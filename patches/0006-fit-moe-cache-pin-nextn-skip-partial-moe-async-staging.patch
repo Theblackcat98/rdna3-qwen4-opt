@@ -1,0 +1,265 @@
+From 7497d91a953e34196d6b03bc6a63a200978c3264 Mon Sep 17 00:00:00 2001
+From: Veritas <ntantardini@gmail.com>
+Date: Fri, 4 Dec 2026 22:46:23 -0800
+Subject: [PATCH] fit/moe-cache: pin NextN MTP layers, skip uncacheable
+ partial-MoE spill, and stage async host uploads
+
+---
+ common/fit.cpp          | 80 +++++++++++++++++++++++++++++++---------
+ src/llama-moe-cache.cpp | 81 ++++++++++++++++++++++++++++++++++++++---
+ 2 files changed, 138 insertions(+), 23 deletions(-)
+
+diff --git a/common/fit.cpp b/common/fit.cpp
+index 7ab89cc0..43f38f61 100644
+--- a/common/fit.cpp
++++ b/common/fit.cpp
+@@ -64,7 +64,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+         uint32_t & hp_ngl_skip,
+         uint32_t & hp_n_ctx_train,
+         uint32_t & hp_n_expert,
+-        ggml_log_level log_level) {
++        ggml_log_level log_level,
++        uint32_t * hp_n_nextn = nullptr) {
+     common_fit_log_scope log_scope(log_level);
+ 
+     llama_model_params mparams_copy = *mparams;
+@@ -150,11 +151,15 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
+     }
+ 
+     hp_ngl         = llama_model_n_layer(model);
++    const uint32_t n_layer_nextn = llama_model_n_layer_nextn(model);
+     if (mparams->load_mtp) {
+-        hp_ngl    += llama_model_n_layer_nextn(model);
++        hp_ngl    += n_layer_nextn;
++    }
++    if (hp_n_nextn != nullptr) {
++        *hp_n_nextn = mparams->load_mtp ? n_layer_nextn : 0;
+     }
+     // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
+-    hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
++    hp_ngl_skip    = mparams->load_mtp ? 0 : n_layer_nextn;
+     hp_n_ctx_train = llama_model_n_ctx_train(model);
+     hp_n_expert    = llama_model_n_expert(model);
+ 
+@@ -277,6 +282,7 @@ static void common_params_fit_impl(
+     uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
+     uint32_t hp_nct = 0; // hparams.n_ctx_train
+     uint32_t hp_nex = 0; // hparams.n_expert
++    uint32_t hp_n_nextn = 0; // active loaded NextN/MTP layers (pinned on GPU ahead of trunk spill)
+ 
+     // with non-unified kv, we need to take into account n_streams
+     // for example, if memory can hold more than model's trained context size, we must extend the n_ctx to hold enough n_streams
+@@ -348,7 +354,7 @@ static void common_params_fit_impl(
+     // step 1: get data for default parameters and check whether any changes are necessary in the first place
+ 
+     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
+-    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
++    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &hp_n_nextn);
+ 
+     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
+     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
+@@ -663,22 +669,57 @@ static void common_params_fit_impl(
+         mparams.tensor_split = tensor_split;
+ 
+         size_t itbo = 0;
++        auto push_tbo = [&](uint32_t il, common_layer_fraction_t lf, ggml_backend_buffer_type_t buft) {
++            if (itbo + 1 >= ntbo) {
++                tensor_buft_overrides[itbo].pattern = nullptr;
++                tensor_buft_overrides[itbo].buft    = nullptr;
++                itbo++;
++                mparams.tensor_buft_overrides = tensor_buft_overrides;
++                throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
++                    + std::to_string(ntbo) + " is insufficient for model");
++            }
++            tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, lf);
++            tensor_buft_overrides[itbo].buft    = buft;
++            itbo++;
++        };
++
++        const uint32_t n_layer_main = hp_ngl >= hp_n_nextn ? (hp_ngl - hp_n_nextn) : hp_ngl;
+         for (size_t id = 0; id < nd; id++) {
+-            il0 += ngl_per_device[id].n_full();
+-            for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
+-                if (itbo + 1 >= ntbo) {
+-                    tensor_buft_overrides[itbo].pattern = nullptr;
+-                    tensor_buft_overrides[itbo].buft    = nullptr;
+-                    itbo++;
+-                    mparams.tensor_buft_overrides = tensor_buft_overrides;
+-                    throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
+-                        + std::to_string(ntbo) + " is insufficient for model");
++            const uint32_t dev_start   = il0;
++            const uint32_t dev_n_layer = ngl_per_device[id].n_layer;
++            const uint32_t dev_n_part  = ngl_per_device[id].n_part;
++            if (hp_n_nextn == 0) {
++                const uint32_t part_start = dev_start + ngl_per_device[id].n_full();
++                for (uint32_t il = part_start; il < part_start + dev_n_part; il++) {
++                    push_tbo(il, il == part_start ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE,
++                             il == part_start ? overflow_bufts[id] : ggml_backend_cpu_buffer_type());
++                }
++            } else if (dev_n_part > 0) {
++                // Keep active NextN/MTP blocks (blk.n_layer_main..hp_ngl-1) resident on GPU ahead of trunk spill:
++                // MTP draft heads run multiple times per decode step, so spilling them causes severe PCIe/sync stalls.
++                const uint32_t dev_end     = dev_start + dev_n_layer;
++                const uint32_t trunk_end   = std::min(dev_end, n_layer_main);
++                const uint32_t n_trunk     = trunk_end > dev_start ? (trunk_end - dev_start) : 0;
++                const uint32_t nextn_start = std::max(dev_start, n_layer_main);
++                const uint32_t nextn_end   = std::min(dev_end, hp_ngl);
++                const uint32_t n_nextn     = nextn_end > nextn_start ? (nextn_end - nextn_start) : 0;
++
++                const uint32_t spill_trunk = std::min(dev_n_part, n_trunk);
++                const uint32_t spill_nextn = dev_n_part > n_trunk ? std::min(dev_n_part - n_trunk, n_nextn) : 0;
++
++                bool first = true;
++                for (uint32_t il = trunk_end - spill_trunk; il < trunk_end; il++) {
++                    push_tbo(il, first ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE,
++                             first ? overflow_bufts[id] : ggml_backend_cpu_buffer_type());
++                    first = false;
++                }
++                for (uint32_t il = nextn_end - spill_nextn; il < nextn_end; il++) {
++                    push_tbo(il, first ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE,
++                             first ? overflow_bufts[id] : ggml_backend_cpu_buffer_type());
++                    first = false;
+                 }
+-                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
+-                tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+-                itbo++;
+             }
+-            il0 += ngl_per_device[id].n_part;
++            il0 += dev_n_layer;
+         }
+         tensor_buft_overrides[itbo].pattern = nullptr;
+         tensor_buft_overrides[itbo].buft    = nullptr;
+@@ -909,7 +950,10 @@ static void common_params_fit_impl(
+         }
+ 
+         // try to fit at least part of one more layer
+-        if (ngl_per_device[id_dense_start].n_layer > (id < nd - 1 ? 0 : 1)) {
++        // skip CPU partial-MoE fractions when MoE cache is enabled: llama_moe_cache only caches layers
++        // whose full expert set is in host memory, so a partial-MoE layer would run uncached on CPU
++        const bool skip_partial_cpu_moe = (id == nd - 1) && (cparams->moe_cache_size > 0);
++        if (!skip_partial_cpu_moe && ngl_per_device[id_dense_start].n_layer > (id < nd - 1 ? 0 : 1)) {
+             std::vector<ngl_t> ngl_per_device_test = ngl_per_device;
+             size_t id_dense_start_test = id_dense_start;
+             ngl_per_device_test[id_dense_start_test].n_layer--;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index db30860c..aa8be4d8 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -336,6 +336,11 @@ struct llama_moe_cache::impl {
+         ggml_context_ptr ctx;
+         ggml_backend_buffer_ptr buf;
+         size_t buf_size = 0;
++
++        // optional pinned host staging buffer so mmap'd/unpinned expert uploads stay async
++        ggml_backend_buffer_type_t staging_buft = nullptr;
++        ggml_backend_buffer_ptr    staging_buf;
++        size_t                     staging_size = 0;
+     };
+ 
+     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
+@@ -588,6 +593,18 @@ struct llama_moe_cache::impl {
+         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
+ 
+         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
++        for (device & d : devices) {
++            if (d.host_bytes == 0) {
++                continue;
++            }
++            ggml_backend_buffer_type_t h = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
++            if (h != nullptr && h != ggml_backend_cpu_buffer_type()) {
++                d.staging_buft = h;
++                if (buft_host == ggml_backend_cpu_buffer_type()) {
++                    buft_host = h;
++                }
++            }
++        }
+         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
+ 
+         for (size_t ig = 0; ig < groups.size(); ++ig) {
+@@ -934,24 +951,78 @@ struct llama_moe_cache::impl {
+         }
+ 
+         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
++        // stage unpinned (e.g. mmap'd) sources into pinned host memory so backend uploads stay async without per-expert sync stalls
++        device & dev = devices[g.id];
++        uint8_t * stage_base = nullptr;
++        size_t    stage_off  = 0;
++        if (!fills.empty() && dev.staging_buft != nullptr) {
++            size_t stage_bytes = 0;
++            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                const ggml_tensor * w = l.experts[ip];
++                const bool w_pinned = w->buffer != nullptr && ggml_backend_buffer_get_type(w->buffer) == dev.staging_buft;
++                const size_t expert_size = w->nb[2];
++                for (size_t i = 0; i < fills.size();) {
++                    size_t n = 1;
++                    while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
++                        n++;
++                    }
++                    if (!w_pinned) {
++                        stage_bytes += n * expert_size;
++                    }
++                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
++                        if (g.scale_banks[ip][k] != nullptr) {
++                            stage_bytes += n * (size_t) g.scale_rows[ip][k] * sizeof(float);
++                        }
++                    }
++                    i += n;
++                }
++            }
++            if (stage_bytes > 0 && stage_bytes <= 64u * 1024u * 1024u) {
++                if (dev.staging_size < stage_bytes) {
++                    const size_t alloc_bytes = std::max<size_t>(stage_bytes, 4u * 1024u * 1024u);
++                    dev.staging_buf.reset(ggml_backend_buft_alloc_buffer(dev.staging_buft, alloc_bytes));
++                    dev.staging_size = dev.staging_buf ? ggml_backend_buffer_get_size(dev.staging_buf.get()) : 0;
++                }
++                if (dev.staging_buf && dev.staging_size >= stage_bytes) {
++                    stage_base = (uint8_t *) ggml_backend_buffer_get_base(dev.staging_buf.get());
++                }
++            }
++        }
++
+         size_t bytes = 0;
+         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+             const ggml_tensor * w    = l.experts[ip];
+             ggml_tensor       * bank = g.banks[ip];
+             const size_t expert_size = w->nb[2];
++            const bool w_pinned = dev.staging_buft != nullptr && w->buffer != nullptr &&
++                                  ggml_backend_buffer_get_type(w->buffer) == dev.staging_buft;
+             for (size_t i = 0; i < fills.size();) {
+                 size_t n = 1;
+                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                     n++;
+                 }
+-                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+-                bytes += n*expert_size;
++                const size_t slice_bytes = n * expert_size;
++                const void * src_ptr = (const uint8_t *) w->data + fills[i].expert * expert_size;
++                if (!w_pinned && stage_base != nullptr) {
++                    std::memcpy(stage_base + stage_off, src_ptr, slice_bytes);
++                    src_ptr = stage_base + stage_off;
++                    stage_off += slice_bytes;
++                }
++                ggml_backend_tensor_set_async(backend, bank, src_ptr, fills[i].slot * expert_size, slice_bytes);
++                bytes += slice_bytes;
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                         const int64_t rows = g.scale_rows[ip][k];
+-                        const size_t scale_size = rows*sizeof(float);
+-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+-                        bytes += n*scale_size;
++                        const size_t scale_size = rows * sizeof(float);
++                        const size_t sbytes = n * scale_size;
++                        const void * ssrc = l.scales[ip][k].data() + fills[i].expert * rows;
++                        if (stage_base != nullptr) {
++                            std::memcpy(stage_base + stage_off, ssrc, sbytes);
++                            ssrc = stage_base + stage_off;
++                            stage_off += sbytes;
++                        }
++                        ggml_backend_tensor_set_async(backend, scale_bank, ssrc, fills[i].slot * scale_size, sbytes);
++                        bytes += sbytes;
+                     }
+                 }
+                 i += n;
+-- 
+2.56.1
+
