@@ -99,6 +99,7 @@ def main():
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temp0-check", action="store_true")
     ap.add_argument("--out-jsonl", default=f"{ROOT}/rdna3-qwen4-opt/results/phase0_runs.jsonl")
+    ap.add_argument("--save-log", default="")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--timeout", type=int, default=90)
     args = ap.parse_args()
@@ -222,6 +223,10 @@ def main():
                 proc.wait(timeout=5)
 
     log = open(log_path).read()
+    if args.save_log:
+        os.makedirs(os.path.dirname(args.save_log), exist_ok=True)
+        with open(args.save_log, "w") as sf:
+            sf.write(log)
     os.remove(log_path)
 
     # Extract memory breakdown and spilled layers from verbose log

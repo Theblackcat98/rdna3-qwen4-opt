@@ -1,0 +1,376 @@
+From 5cb61a795b181c5e3e622d8e93c8ffeadcfff1c4 Mon Sep 17 00:00:00 2001
+From: Veritas <ntantardini@gmail.com>
+Date: Fri, 4 Dec 2026 20:31:34 -0800
+Subject: [PATCH] vulkan: fuse HC_POST_GATE_SHORT, RMS_NORM_SCALE, and
+ MUL_MAT_SCALE for qwen4exp
+
+---
+ .../ggml-vulkan/ggml-vulkan-push-constants.h  |   5 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      |  10 ++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 105 ++++++++++++++++--
+ .../vulkan-shaders/mul_mat_vec_base.glsl      |  10 ++
+ .../vulkan-shaders/mul_mat_vec_iface.glsl     |   1 +
+ .../ggml-vulkan/vulkan-shaders/rms_norm.comp  |   2 +-
+ 6 files changed, 119 insertions(+), 14 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+index d3d2d0db..521db803 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h
+@@ -71,6 +71,7 @@ struct vk_mat_vec_push_constants {
+     uint32_t ne12;
+     uint32_t broadcast2;
+     uint32_t broadcast3;
++    float scale_const;
+ };
+ 
+ struct vk_mat_vec_p021_push_constants {
+@@ -1262,7 +1263,7 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context *
+ 
+ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
+         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
+-        float eps, uint32_t num_partials) {
++        float eps, uint32_t num_partials, float post_scale = 1.0f) {
+     const uint32_t src0_type_size = ggml_type_size(src0->type);
+     const uint32_t src1_type_size = ggml_type_size(src1->type);
+     const uint32_t dst_type_size = ggml_type_size(dst->type);
+@@ -1273,6 +1274,6 @@ static vk_op_binary_push_constants ggml_vk_rms_norm_push_constants(
+         (uint32_t)src1->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2],(uint32_t)src1->ne[3], (uint32_t)src1->nb[0] / src1_type_size, (uint32_t)src1->nb[1] / src1_type_size, (uint32_t)src1->nb[2] / src1_type_size, (uint32_t)src1->nb[3] / src1_type_size,
+         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],(uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
+         0,
+-        eps, 0.0f, (int32_t)num_partials,
++        eps, post_scale, (int32_t)num_partials,
+     };
+ }
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index be7d5bfb..e4233a8d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -614,6 +614,14 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
+     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+ };
+ 
++// scale_out*sigmoid(x) as the hc_post weights (qwen4exp hc_combine when w_down_inject is merged)
++static constexpr std::initializer_list<ggml_op> hc_post_gate_short_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
++
++static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_short_edges {
++    { 1, 0, 0 }, // scale->src[0]   == sigmoid
++    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
++};
++
+ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
+     { 1, 0, 0 }, // reshape->src[0]  == softmax
+     { 2, 0, 0 }, // argsort->src[0]  == softmax
+@@ -686,6 +694,7 @@ enum topk_moe_mode {
+ 
+ enum rms_norm_mode {
+     RMS_NORM_MUL,
++    RMS_NORM_SCALE,
+     RMS_NORM_MUL_ADD,
+     RMS_NORM_MUL_ADD_MUL,
+     RMS_NORM_MUL_ROPE,
+@@ -1202,6 +1211,7 @@ typedef std::vector<vk_submission> vk_sequence;
+ #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
+ #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
+ #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
++#define MAT_VEC_FUSION_FLAGS_SCALE_CONST 0x80
+ 
+ struct vk_staging_memcpy {
+     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index bc9d80aa..6b03ac11 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -8092,14 +8092,19 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
+     }
+ 
+     uint32_t fusion_flags = 0;
++    float scale_const = 1.0f;
+ 
+     vk_subbuffer d_F0 = d_D;
+     if (ctx->num_additional_fused_ops > 0) {
+-        const ggml_tensor * add = cgraph->nodes[node_idx + 1];
+-        const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
+-
+-        d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
+-        fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
++        const ggml_tensor * fused1 = cgraph->nodes[node_idx + 1];
++        if (fused1->op == GGML_OP_SCALE) {
++            fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE_CONST;
++            scale_const = ggml_get_op_params_f32(fused1, 0);
++        } else {
++            const ggml_tensor * bias = fused1->src[0] == dst ? fused1->src[1] : fused1->src[0];
++            d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
++            fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
++        }
+     }
+ 
+     vk_subbuffer d_F1 = d_D;
+@@ -8131,6 +8136,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
+             stride_batch_x, stride_batch_y, stride_batch_d,
+             fusion_flags, base_work_group_y,
+             (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
++            scale_const,
+         };
+         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
+                                   {
+@@ -8531,7 +8537,7 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+ 
+     const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,        true);
+     const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, residual, true);
+-    // with a fused gate, post is scale(sigmoid(scale(p_src))) and the shader applies it to p_src
++    // with a fused gate, post is scale(sigmoid(scale(p_src))) or scale(sigmoid(p_src)) and the shader applies it to p_src
+     const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post;
+     const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, p_src,    true);
+     const vk_subbuffer c_buf = comb ? ggml_vk_tensor_subbuffer(ctx, comb, true) : x_buf;
+@@ -8546,7 +8552,7 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
+         ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst,  1), ggml_vk_nb_elem(dst,  2),
+         0, 0, 0, 0, 0,
+         gate_scale_in ? 1u : 0u,
+-        gate_scale_in ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
++        (gate_scale_in && gate_scale_in->op == GGML_OP_SCALE) ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
+         gate_scale_in ? ggml_get_op_params_f32(post, 0) : 1.0f,
+     };
+     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
+@@ -12951,8 +12957,13 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+ 
+     ggml_tensor * dst;
+     const ggml_tensor * src1;
++    float post_scale = 1.0f;
+ 
+-    if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
++    if (ctx->fused_rms_norm_mode == RMS_NORM_SCALE) {
++        dst = cgraph->nodes[node_idx + 1];
++        src1 = src0;
++        post_scale = ggml_get_op_params_f32(dst, 0);
++    } else if (ctx->fused_rms_norm_mode != RMS_NORM_COUNT) {
+         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+         dst = mul;
+         src1 = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+@@ -12962,7 +12973,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+     }
+ 
+     const uint32_t num_partials = ctx->do_add_rms_partials ? ggml_vk_rms_num_partials(ctx, dst) : 0;
+-    vk_op_binary_push_constants bin = ggml_vk_rms_norm_push_constants(src0, src1, dst, op_params[0], num_partials);
++    vk_op_binary_push_constants bin = ggml_vk_rms_norm_push_constants(src0, src1, dst, op_params[0], num_partials, post_scale);
+ 
+     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE ||
+         ctx->fused_rms_norm_mode == RMS_NORM_MUL_ROPE_VIEW_SET_ROWS) {
+@@ -13046,7 +13057,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
+                 ggml_vk_subbuffer(ctx, buf[6], offset[6]),
+             }, pc, elements);
+     } else {
+-        GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
++        GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_MUL || ctx->fused_rms_norm_mode == RMS_NORM_SCALE || ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
+         ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
+     }
+ 
+@@ -14603,6 +14614,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+         break;
+     case GGML_OP_UNARY:
++        if (ctx->fused_hc_post_gate) {
++            ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
++            ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
++            break;
++        }
+         if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
+             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
+             break;
+@@ -15668,6 +15684,17 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
+            ggml_are_same_shape(scale_in->src[0], scale_out);
+ }
+ 
++static bool ggml_vk_can_fuse_hc_post_gate_short(const struct ggml_cgraph * cgraph, int node_idx) {
++    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
++    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
++
++    // the shader folds sigmoid -> scale (with scale_in = 1.0f); a bias on scale is not handled
++    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
++           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
++           sigmoid->src[0]->type == GGML_TYPE_F32 &&
++           ggml_are_same_shape(sigmoid->src[0], scale_out);
++}
++
+ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
+     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
+         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
+@@ -15780,6 +15807,36 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
+         return true;
+     };
+ 
++    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_SCALE) {
++        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
++        const ggml_tensor * scale    = cgraph->nodes[node_idx + 1];
++        if (ctx->do_add_rms_partials) {
++            return false;
++        }
++        if (rms_norm->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
++            ggml_get_op_params_f32(scale, 1) != 0.0f ||
++            !ggml_is_contiguous_rows(rms_norm->src[0]) ||
++            !ggml_are_same_shape(rms_norm, scale)) {
++            return false;
++        }
++    }
++
++    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_SCALE) {
++        const ggml_tensor * mul   = cgraph->nodes[node_idx];
++        const ggml_tensor * scale = cgraph->nodes[node_idx + 1];
++        const ggml_tensor * src0  = mul->src[0];
++        const ggml_tensor * src1  = mul->src[1];
++        // mat-vec only, routed strictly to ggml_vk_mul_mat_vec_q_f16
++        if (ggml_nrows(mul) != 1 || mul->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
++            ggml_get_op_params_f32(scale, 1) != 0.0f ||
++            !ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) ||
++            ggml_is_permuted(src0) || ggml_is_permuted(src1) ||
++            src0->type == GGML_TYPE_F16 ||
++            !(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
++            return false;
++        }
++    }
++
+     if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_MUL_MAT && ops.begin()[1] == GGML_OP_ADD) {
+         // additional constraints specific to this fusion
+         const ggml_tensor *mul = cgraph->nodes[node_idx];
+@@ -16585,6 +16642,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 fusion_string = "MUL_MAT_ADD";
+                 op_srcs_fused_elementwise[0] = false;
+                 op_srcs_fused_elementwise[1] = true;
++            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE })) {
++                ctx->num_additional_fused_ops = 1;
++                fusion_string = "MUL_MAT_SCALE";
++                op_srcs_fused_elementwise[0] = false;
++                op_srcs_fused_elementwise[1] = true;
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID, GGML_OP_MUL })) {
+                 ctx->num_additional_fused_ops = 2;
+                 fusion_string = "MUL_MAT_ID_ADD_ID_MUL";
+@@ -16629,6 +16691,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 ctx->fused_hc_post_gate = true;
+                 fusion_string = "HC_POST_GATE";
+                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
++            } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate_short_pattern, { i + 2 }) &&
++                       ggml_check_edges(cgraph, i, hc_post_gate_short_edges) &&
++                       ggml_vk_can_fuse_hc_post_gate_short(cgraph, i)) {
++                ctx->num_additional_fused_ops = hc_post_gate_short_pattern.size() - 1;
++                ctx->fused_hc_post_gate = true;
++                fusion_string = "HC_POST_GATE_SHORT";
++                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
+                 ctx->num_additional_fused_ops = 3;
+                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_MUL;
+@@ -16654,6 +16723,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 // they are overwritten, and one workgroup per row. So close enough.
+                 op_srcs_fused_elementwise[0] = true;
+                 op_srcs_fused_elementwise[1] = true;
++            } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE })) {
++                ctx->num_additional_fused_ops = 1;
++                ctx->fused_rms_norm_mode = RMS_NORM_SCALE;
++                fusion_string = "RMS_NORM_SCALE";
++                op_srcs_fused_elementwise[0] = true;
++                op_srcs_fused_elementwise[1] = true;
+             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
+                 ctx->num_additional_fused_ops = 1;
+                 switch (ggml_get_unary_op(cgraph->nodes[i])) {
+@@ -17079,6 +17154,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+             keep_pattern(hc_post_gate_pattern);
+             continue;
+         }
++        if (match_pattern(hc_post_gate_short_pattern, first_unused)) {
++            add_pattern_alloc_deps(hc_post_gate_short_pattern, first_unused + (int) hc_post_gate_short_pattern.size() - 1);
++            keep_pattern(hc_post_gate_short_pattern);
++            continue;
++        }
+ 
+         // First, grab the next unused node.
+         current_set.push_back(first_unused);
+@@ -17119,7 +17199,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
+                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
+                 match_pattern(rope_view_set_rows_pattern, j) ||
+-                match_pattern(hc_post_gate_pattern, j)) {
++                match_pattern(hc_post_gate_pattern, j) ||
++                match_pattern(hc_post_gate_short_pattern, j)) {
+                 continue;
+             }
+             bool ok = true;
+@@ -17127,8 +17208,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph,
+                 if (!used[c] &&
+                     is_src_of(graph->nodes[j], graph->nodes[c]) &&
+                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
++                    !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_SCALE && empty_or_scheduled_between(c+1, j)) &&
+                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
++                    !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_SCALE) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_ADD_ID) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT_ID && graph->nodes[j]->op == GGML_OP_MUL) &&
+                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_ADD && graph->nodes[j]->op == GGML_OP_ADD) &&
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
+index e080ff06..5c6b1c0b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
+@@ -37,6 +37,7 @@ layout (push_constant) uniform parameter
+     uint ne12;
+     uint broadcast2;
+     uint broadcast3;
++    float scale_const;
+ #endif
+ } p;
+ 
+@@ -137,6 +138,9 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t
+                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                 }
++                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE_CONST) != 0) {
++                    temp[j][n] *= FLOAT_TYPE(p.scale_const);
++                }
+ #endif
+                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+             }
+@@ -196,6 +200,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
+                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                     temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                 }
++                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE_CONST) != 0) {
++                    temp[j][n] *= FLOAT_TYPE(p.scale_const);
++                }
+ #endif
+                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+             }
+@@ -245,6 +252,9 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
+                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                     tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                 }
++                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE_CONST) != 0) {
++                    tmpsh[j][n][0] *= FLOAT_TYPE(p.scale_const);
++                }
+ #endif
+                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+             }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iface.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iface.glsl
+index 19fefd52..549d4b4f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iface.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iface.glsl
+@@ -9,6 +9,7 @@
+ #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
+ #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
+ #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
++#define MAT_VEC_FUSION_FLAGS_SCALE_CONST 0x80
+ 
+ layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+ #if defined(A_TYPEV4)
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+index b73fdeca..b081d1f9 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rms_norm.comp
+@@ -136,7 +136,7 @@ void rms_norm(uint num_iters) {
+             #endif
+ 
+             const FLOAT_TYPE mean = sum / FLOAT_TYPE(ncols);
+-            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1));
++            const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.param1)) * FLOAT_TYPE(p.param2);
+ 
+ #if RMS_NORM_ROPE_FUSION
+             for (uint col = tid; col < ncols; col += BLOCK_SIZE) {
+-- 
+2.56.1
+
