@@ -112,7 +112,9 @@ def main():
         sys.exit(f"ABORT: card1 idle VRAM too high ({v0} / {vtot} MiB)")
 
     on_disp = display_on_card1()
-    min_ft = (2048 if args.mtp else 1792) + args.moe_cache_mib
+    # Note: llama.cpp --fit accounts for --moe-cache-mib inside context automatically.
+    # Vulkan already excludes desktop VRAM (~850 MiB) from its reported free pool; HIP over-reports by ~650 MiB.
+    min_ft = (2048 if args.mtp else (1280 if args.backend == "vulkan" else 1792))
     if on_disp and args.fit_target < min_ft:
         sys.exit(f"ABORT: display is on card1; fit-target {args.fit_target} < safe minimum {min_ft}")
 
