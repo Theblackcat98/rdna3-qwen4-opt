@@ -222,7 +222,7 @@ def main():
                     pass
                 proc.wait(timeout=5)
 
-    log = open(log_path).read()
+    log = open(log_path, errors="replace").read()
     if args.save_log:
         os.makedirs(os.path.dirname(args.save_log), exist_ok=True)
         with open(args.save_log, "w") as sf:
