@@ -189,13 +189,11 @@ private:
         DeviceBuffer ffn_down_shexp;      // Q8_0 / Q5_K [512, 2048]
         GgmlType     shexp_type = GgmlType::Q8_0;
 
-        // MoE Experts: EITHER GPU resident OR pinned host backing
+        // MoE Experts: EITHER GPU resident OR contiguous 1-DMA pinned host slabs [256][gate|up|down]
         DeviceBuffer ffn_gate_exps_gpu;
         DeviceBuffer ffn_up_exps_gpu;
         DeviceBuffer ffn_down_exps_gpu;
-        PinnedBuffer ffn_gate_exps_host;
-        PinnedBuffer ffn_up_exps_host;
-        PinnedBuffer ffn_down_exps_host;
+        PinnedBuffer ffn_exps_slab_host;
         GgmlType     moe_gate_type = GgmlType::IQ4_XS;
         GgmlType     moe_down_type = GgmlType::Q4_K;
     };
@@ -223,16 +221,15 @@ private:
         DeviceBuffer k_pooled;   // [max_ctx/4, 128] FP16
     };
 
-    // GPU MoE LRU Cache for non-resident layers
+    // GPU MoE LRU Cache for non-resident layers (1 contiguous 1.625 MiB slab per slot -> 1 DMA/miss!)
     struct MoeLruCache {
         int n_slots = 0;
         size_t gate_exp_bytes = 0;
         size_t up_exp_bytes   = 0;
         size_t down_exp_bytes = 0;
+        size_t slab_bytes     = 0; // gate + up + down
 
-        DeviceBuffer d_gate_pool;
-        DeviceBuffer d_up_pool;
-        DeviceBuffer d_down_pool;
+        DeviceBuffer d_slab_pool;  // [n_slots][gate | up | down]
 
         // Per-slot owner: (layer, expert) or (-1, -1)
         std::vector<int16_t> slot_layer;
@@ -332,8 +329,10 @@ private:
 
     PinnedBuffer h_emb_pin_;       // [kPrefillT, 2048] F32
     PinnedBuffer h_ple_pin_;       // [kPrefillT, 2048] F32
-    PinnedBuffer h_router_ids_pin_;// [kCachedPtrStride] int32_t
-    PinnedBuffer h_exp_ptrs_pin_;  // 3 * [kCachedPtrStride] void*
+    CoherentPinnedBuffer h_router_ids_coh_;  // [kCachedPtrStride] int32_t (GPU writes directly!)
+    CoherentPinnedBuffer h_router_flag_coh_; // [1] uint32_t (system-scope release atomic counter!)
+    CoherentPinnedBuffer h_exp_ptrs_coh_;    // [40][3 * kCachedPtrStride] void* (zero-copy per-layer ptr table!)
+    uint32_t router_poll_seq_ = 0;
     PinnedBuffer h_argmax_pin_;    // [kMaxT] int32_t
 
     // Shared scratch pools for mutually-exclusive large [kPrefillT, 8192/12288] intermediates (saves 96 MiB!)
@@ -389,7 +388,6 @@ private:
     DeviceBuffer d_shexp_mid_q8_;  // [kPrefillT, 16] BlockQ8_1
     DeviceBuffer d_shexp_out_;     // [kPrefillT, 2048] F32
     DeviceBuffer d_moe_act_q8_;    // [kPrefillT * 8, 16] BlockQ8_1
-    DeviceBuffer d_exp_ptrs_;      // 3 * [kCachedPtrStride] void*
     DeviceBuffer d_exp_counts_;    // [256] int32_t (GPU MoE prefill grouping)
     DeviceBuffer d_exp_offsets_;   // [256] int32_t
     DeviceBuffer d_grouped_slots_; // [kPrefillT * 8] int32_t

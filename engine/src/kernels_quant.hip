@@ -2273,7 +2273,7 @@ void kernel_moe_iq4_xs_swiglu_q8_grouped(
     const int32_t * __restrict__ exp_offsets,
     const int32_t * __restrict__ grouped_slots,
     BlockQ8_1 * __restrict__ act_q8_out,
-    int M, int K, int n_used)
+    int M, int K, int n_used, size_t exp_byte_stride)
 {
     const int exp_id = blockIdx.y;
     const int cnt = exp_counts[exp_id];
@@ -2293,9 +2293,9 @@ void kernel_moe_iq4_xs_swiglu_q8_grouped(
     const int nb_out   = M >> 5;
     const int nb_k     = K >> 8;
     const int nb_q8    = K >> 5;
-    const size_t exp_stride = (size_t)M * nb_k;
-    const BlockIQ4_XS * wg_exp = W_gate + (size_t)exp_id * exp_stride;
-    const BlockIQ4_XS * wu_exp = W_up   + (size_t)exp_id * exp_stride;
+    const size_t stride_b = exp_byte_stride ? exp_byte_stride : ((size_t)M * nb_k * sizeof(BlockIQ4_XS));
+    const BlockIQ4_XS * wg_exp = reinterpret_cast<const BlockIQ4_XS *>(reinterpret_cast<const uint8_t *>(W_gate) + (size_t)exp_id * stride_b);
+    const BlockIQ4_XS * wu_exp = reinterpret_cast<const BlockIQ4_XS *>(reinterpret_cast<const uint8_t *>(W_up)   + (size_t)exp_id * stride_b);
 
     const int wave_id = tid >> 5; // 0..7
     const int lane    = tid & 31;
@@ -2394,7 +2394,7 @@ void kernel_moe_q4_k_down_grouped_atomic(
     const int32_t * __restrict__ grouped_slots,
     const float * __restrict__ expert_weights,
     float * __restrict__ out, // pre-initialized to shared_out!
-    int H, int K, int n_used)
+    int H, int K, int n_used, size_t exp_byte_stride)
 {
     const int exp_id = blockIdx.y;
     const int cnt = exp_counts[exp_id];
@@ -2416,7 +2416,9 @@ void kernel_moe_q4_k_down_grouped_atomic(
     const float q0_mask = (q4 == 0) ? 1.0f : 0.0f;
 
     // Unpack W_down[exp_id, row] (2 superblocks = full K=512) ONCE across ALL tokens routed to exp_id!
-    const BlockQ4_K & blk = W_down[((size_t)exp_id * H + row) * nb_k + b_half];
+    const size_t stride_b = exp_byte_stride ? exp_byte_stride : ((size_t)H * nb_k * sizeof(BlockQ4_K));
+    const BlockQ4_K * wd_exp = reinterpret_cast<const BlockQ4_K *>(reinterpret_cast<const uint8_t *>(W_down) + (size_t)exp_id * stride_b);
+    const BlockQ4_K & blk = wd_exp[(size_t)row * nb_k + b_half];
     const uint32_t dd = load_u32_aligned(&blk.d);
     const float d     = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
     const float dmin  = fp16_to_f32((uint16_t)(dd >> 16));
@@ -2925,7 +2927,7 @@ void kernel_moe_wmma_iq4_xs_swiglu_q8_grouped(
     const int32_t * __restrict__ exp_offsets,
     const int32_t * __restrict__ grouped_slots,
     BlockQ8_1 * __restrict__ act_q8_out,
-    int M, int K, int n_used)
+    int M, int K, int n_used, size_t exp_byte_stride)
 {
     const int exp_id = blockIdx.y;
     const int cnt = exp_counts[exp_id];
@@ -2949,9 +2951,9 @@ void kernel_moe_wmma_iq4_xs_swiglu_q8_grouped(
     const int nb_out   = M >> 5;
     const int nb_k     = K >> 8;
     const int nb_q8    = K >> 5;
-    const size_t exp_stride = (size_t)M * nb_k;
-    const BlockIQ4_XS * wg_exp = W_gate + (size_t)exp_id * exp_stride;
-    const BlockIQ4_XS * wu_exp = W_up   + (size_t)exp_id * exp_stride;
+    const size_t stride_b = exp_byte_stride ? exp_byte_stride : ((size_t)M * nb_k * sizeof(BlockIQ4_XS));
+    const BlockIQ4_XS * wg_exp = reinterpret_cast<const BlockIQ4_XS *>(reinterpret_cast<const uint8_t *>(W_gate) + (size_t)exp_id * stride_b);
+    const BlockIQ4_XS * wu_exp = reinterpret_cast<const BlockIQ4_XS *>(reinterpret_cast<const uint8_t *>(W_up)   + (size_t)exp_id * stride_b);
 
     const int wave_id = tid >> 5;   // 0..3
     const int lane    = tid & 31;
@@ -3321,7 +3323,8 @@ void launch_moe_prefill_grouped(
     const BlockQ8_1 * x_q8, const int32_t * expert_ids, const float * expert_weights,
     const float * shared_out, BlockQ8_1 * act_q8_tmp, float * out,
     int32_t * d_exp_counts, int32_t * d_exp_offsets, int32_t * d_grouped_slots,
-    int M_ff, int H, int n_expert, int n_used, int T, hipStream_t stream)
+    int M_ff, int H, int n_expert, int n_used, int T, hipStream_t stream,
+    size_t exp_byte_stride)
 {
     const int total_slots = T * n_used;
     // 1. Group (tok, slot) indices by expert_id on GPU (1 WG, <5 us)
@@ -3333,12 +3336,12 @@ void launch_moe_prefill_grouped(
         hipLaunchKernelGGL(kernel_moe_wmma_iq4_xs_swiglu_q8_grouped,
                            dim3(M_ff / 32, n_expert), dim3(128), 0, stream,
                            W_gate, W_up, x_q8, d_exp_counts, d_exp_offsets, d_grouped_slots,
-                           act_q8_tmp, M_ff, H, n_used);
+                           act_q8_tmp, M_ff, H, n_used, exp_byte_stride);
     } else {
         hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_grouped,
                            dim3(M_ff / 32, n_expert), dim3(256), 0, stream,
                            W_gate, W_up, x_q8, d_exp_counts, d_exp_offsets, d_grouped_slots,
-                           act_q8_tmp, M_ff, H, n_used);
+                           act_q8_tmp, M_ff, H, n_used, exp_byte_stride);
     }
     // 3. Initialize output from shared_out (or zeros), then atomicAdd expert-grouped Q4_K Down!
     if (shared_out != nullptr) {
@@ -3350,7 +3353,7 @@ void launch_moe_prefill_grouped(
     hipLaunchKernelGGL(kernel_moe_q4_k_down_grouped_atomic,
                        dim3((H + 7) / 8, n_expert), dim3(256), 0, stream,
                        W_down, act_q8_tmp, d_exp_counts, d_exp_offsets, d_grouped_slots,
-                       expert_weights, out, H, M_ff, n_used);
+                       expert_weights, out, H, M_ff, n_used, exp_byte_stride);
 }
 
 void launch_moe_iq4_xs_swiglu_q8_ptrs(

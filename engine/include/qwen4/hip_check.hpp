@@ -79,4 +79,43 @@ struct PinnedBuffer {
     template <typename T> T * as() const { return reinterpret_cast<T *>(ptr); }
 };
 
+struct CoherentPinnedBuffer {
+    void * ptr     = nullptr;
+    void * dev_ptr = nullptr;
+    size_t bytes   = 0;
+
+    CoherentPinnedBuffer() = default;
+    explicit CoherentPinnedBuffer(size_t n) { alloc(n); }
+    ~CoherentPinnedBuffer() { free(); }
+
+    CoherentPinnedBuffer(const CoherentPinnedBuffer &) = delete;
+    CoherentPinnedBuffer & operator=(const CoherentPinnedBuffer &) = delete;
+    CoherentPinnedBuffer(CoherentPinnedBuffer && o) noexcept
+        : ptr(o.ptr), dev_ptr(o.dev_ptr), bytes(o.bytes) {
+        o.ptr = nullptr; o.dev_ptr = nullptr; o.bytes = 0;
+    }
+    CoherentPinnedBuffer & operator=(CoherentPinnedBuffer && o) noexcept {
+        if (this != &o) {
+            free();
+            ptr = o.ptr; dev_ptr = o.dev_ptr; bytes = o.bytes;
+            o.ptr = nullptr; o.dev_ptr = nullptr; o.bytes = 0;
+        }
+        return *this;
+    }
+
+    void alloc(size_t n) {
+        free();
+        if (n > 0) {
+            HIP_CHECK(hipHostMalloc(&ptr, n, hipHostMallocMapped | hipHostMallocCoherent));
+            HIP_CHECK(hipHostGetDevicePointer(&dev_ptr, ptr, 0));
+            bytes = n;
+        }
+    }
+    void free() {
+        if (ptr) { (void)hipHostFree(ptr); ptr = nullptr; dev_ptr = nullptr; bytes = 0; }
+    }
+    template <typename T> T * as() const { return reinterpret_cast<T *>(ptr); }
+    template <typename T> T * dev_as() const { return reinterpret_cast<T *>(dev_ptr); }
+};
+
 } // namespace qwen4

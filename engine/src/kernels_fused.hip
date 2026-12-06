@@ -171,7 +171,9 @@ void kernel_router_softmax_topk8(
     const float * __restrict__ logits_in,
     int32_t * __restrict__ out_ids,
     float * __restrict__ out_weights,
-    int n_expert)
+    int n_expert,
+    int32_t * __restrict__ host_out_ids,
+    uint32_t * __restrict__ host_ready_flag)
 {
     const int tok  = blockIdx.x;
     const int lane = threadIdx.x; // 0..31
@@ -240,6 +242,15 @@ void kernel_router_softmax_topk8(
         const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.125f;
         out_ids[tok * 8 + lane]     = top_id[lane];
         out_weights[tok * 8 + lane] = top_w[lane] * inv_w;
+        if (host_out_ids) {
+            host_out_ids[tok * 8 + lane] = top_id[lane];
+        }
+    }
+    if (host_ready_flag) {
+        __threadfence_system();
+        if (lane == 0) {
+            __hip_atomic_fetch_add(host_ready_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
     }
 }
 
@@ -555,13 +566,14 @@ void launch_mtp_eh_concat_q8(
 void launch_moe_router_topk8(
     const float * w_router, const float * x,
     float * logits_scratch, int32_t * out_ids, float * out_weights,
-    int K, int n_expert, int T, hipStream_t stream) {
+    int K, int n_expert, int T, hipStream_t stream,
+    int32_t * host_out_ids, uint32_t * host_ready_flag) {
     dim3 g1((n_expert + 7) / 8, T), b1(128);
     hipLaunchKernelGGL(kernel_router_logits, g1, b1, 0, stream,
                        w_router, x, logits_scratch, K, n_expert);
     dim3 g2(T), b2(32);
     hipLaunchKernelGGL(kernel_router_softmax_topk8, g2, b2, 0, stream,
-                       logits_scratch, out_ids, out_weights, n_expert);
+                       logits_scratch, out_ids, out_weights, n_expert, host_out_ids, host_ready_flag);
 }
 
 void launch_argmax_f32(

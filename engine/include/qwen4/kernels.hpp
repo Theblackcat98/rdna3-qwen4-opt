@@ -57,10 +57,12 @@ void launch_mtp_eh_concat_q8(
 
 // Fused MoE Router: logits = W_router[256, 2048] * x[T, 2048], Softmax(256) -> Top-8 (renormalized).
 // Uses caller-supplied scratch buffer (>= T * n_expert floats) so it is 100% hipGraph-safe!
+// Optional coherent pinned host_out_ids + host_ready_flag bypass D2H copy & hipEventSynchronize!
 void launch_moe_router_topk8(
     const float * w_router, const float * x,
     float * logits_scratch, int32_t * out_ids, float * out_weights,
-    int K, int n_expert, int T, hipStream_t stream);
+    int K, int n_expert, int T, hipStream_t stream,
+    int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr);
 
 // ============================================================================
 // RDNA3 Wave32 v_dot4_i32_i8 Quantized GEMV (T = 1..4 batched in registers)
@@ -145,15 +147,17 @@ void launch_moe_iq4_xs_swiglu_q8_dedup(
     BlockQ8_1 * act_q8_out,
     int M, int K, int n_used, int T, hipStream_t stream);
 
-// Expert-grouped MoE prefill (T > 4, up to T=256):
+// Expert-grouped MoE prefill (T > 4, up to T=512):
 //   Groups all (tok, slot) pairs by expert_id on GPU so each active expert's IQ4_XS Gate+Up
-//   and Q4_K Down weights are read from VRAM ONCE across all tokens routed to it (~8x BW cut!).
+//   and Q4_K Down weights are read from VRAM ONCE across all tokens routed to it (~8-16x BW cut!).
+//   exp_byte_stride == 0 uses tight per-tensor strides; non-zero steps each expert by slab_bytes!
 void launch_moe_prefill_grouped(
     const BlockIQ4_XS * W_gate, const BlockIQ4_XS * W_up, const BlockQ4_K * W_down,
     const BlockQ8_1 * x_q8, const int32_t * expert_ids, const float * expert_weights,
     const float * shared_out, BlockQ8_1 * act_q8_tmp, float * out,
     int32_t * d_exp_counts, int32_t * d_exp_offsets, int32_t * d_grouped_slots,
-    int M_ff, int H, int n_expert, int n_used, int T, hipStream_t stream);
+    int M_ff, int H, int n_expert, int n_used, int T, hipStream_t stream,
+    size_t exp_byte_stride = 0);
 
 // Generic MoE pointer-table kernels for GPU-cached (non-resident) MoE layers:
 //   exp_ptrs[slot] points directly to the expert's weights in VRAM cache OR pinned host memory!

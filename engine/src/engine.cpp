@@ -106,13 +106,12 @@ void launch_gemv_auto(
 void Qwen4Engine::MoeLruCache::init(int slots) {
     n_slots = slots;
     gate_exp_bytes = (size_t)512 * (2048 / 256) * sizeof(BlockIQ4_XS); // 557,056 B
-    up_exp_bytes   = gate_exp_bytes;
-    down_exp_bytes = (size_t)2048 * (512 / 256) * sizeof(BlockQ4_K);   // 589,824 B
+    up_exp_bytes   = gate_exp_bytes;                                    // 557,056 B
+    down_exp_bytes = (size_t)2048 * (512 / 256) * sizeof(BlockQ4_K);    // 589,824 B
+    slab_bytes     = gate_exp_bytes + up_exp_bytes + down_exp_bytes;    // 1,703,936 B (1.625 MiB)
 
     if (slots > 0) {
-        d_gate_pool.alloc((size_t)slots * gate_exp_bytes);
-        d_up_pool.alloc((size_t)slots * up_exp_bytes);
-        d_down_pool.alloc((size_t)slots * down_exp_bytes);
+        d_slab_pool.alloc((size_t)slots * slab_bytes);
     }
     slot_layer.assign(slots, -1);
     slot_expert.assign(slots, -1);
@@ -392,8 +391,11 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     // 5. Allocate Scratch Buffers (sized for kPrefillT=512 with zero-overhead aliasing, hipGraph-safe for T=1..4!)
     h_emb_pin_.alloc(kPrefillT * 2048 * sizeof(float));
     h_ple_pin_.alloc(kPrefillT * 2048 * sizeof(float));
-    h_router_ids_pin_.alloc(kCachedPtrStride * sizeof(int32_t));
-    h_exp_ptrs_pin_.alloc(3 * kCachedPtrStride * sizeof(void *));
+    h_router_ids_coh_.alloc(kCachedPtrStride * sizeof(int32_t));
+    h_router_flag_coh_.alloc(sizeof(uint32_t));
+    *h_router_flag_coh_.as<uint32_t>() = 0;
+    router_poll_seq_ = 0;
+    h_exp_ptrs_coh_.alloc((size_t)40 * 3 * kCachedPtrStride * sizeof(void *));
     h_argmax_pin_.alloc(kMaxT * sizeof(int32_t));
 
     d_pool_a_.alloc((size_t)kPrefillT * 12288 * sizeof(float));
@@ -435,7 +437,6 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     d_shexp_mid_q8_.alloc(kPrefillT * (512 / 32) * sizeof(BlockQ8_1));
     d_shexp_out_.alloc(kPrefillT * 2048 * sizeof(float));
     d_moe_act_q8_.alloc(kPrefillT * 8 * (512 / 32) * sizeof(BlockQ8_1));
-    d_exp_ptrs_.alloc(3 * kCachedPtrStride * sizeof(void *));
     d_exp_counts_.alloc(256 * sizeof(int32_t));
     d_exp_offsets_.alloc(256 * sizeof(int32_t));
     d_grouped_slots_.alloc(kPrefillT * 8 * sizeof(int32_t));
@@ -480,11 +481,27 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
             upload_tensor(blk_name(il, "ffn_down_exps.weight"), L.ffn_down_exps_gpu, &L.moe_down_type);
         } else {
             L.moe_resident = false;
-            L.moe_gate_type = gguf_.require_tensor(blk_name(il, "ffn_gate_exps.weight")).type;
-            L.moe_down_type = gguf_.require_tensor(blk_name(il, "ffn_down_exps.weight")).type;
-            load_tensor_pinned(blk_name(il, "ffn_gate_exps.weight"), L.ffn_gate_exps_host);
-            load_tensor_pinned(blk_name(il, "ffn_up_exps.weight"),   L.ffn_up_exps_host);
-            load_tensor_pinned(blk_name(il, "ffn_down_exps.weight"), L.ffn_down_exps_host);
+            const auto & tg = gguf_.require_tensor(blk_name(il, "ffn_gate_exps.weight"));
+            const auto & tu = gguf_.require_tensor(blk_name(il, "ffn_up_exps.weight"));
+            const auto & td = gguf_.require_tensor(blk_name(il, "ffn_down_exps.weight"));
+            L.moe_gate_type = tg.type;
+            L.moe_down_type = td.type;
+            const int n_exp = (int)cfg.n_expert;
+            const size_t g_eb = tg.nbytes / n_exp;
+            const size_t u_eb = tu.nbytes / n_exp;
+            const size_t d_eb = td.nbytes / n_exp;
+            const size_t slab_b = g_eb + u_eb + d_eb;
+            L.ffn_exps_slab_host.alloc((size_t)n_exp * slab_b);
+            const auto * src_g = reinterpret_cast<const uint8_t *>(gguf_.tensor_data(tg));
+            const auto * src_u = reinterpret_cast<const uint8_t *>(gguf_.tensor_data(tu));
+            const auto * src_d = reinterpret_cast<const uint8_t *>(gguf_.tensor_data(td));
+            auto * dst = L.ffn_exps_slab_host.as<uint8_t>();
+            for (int e = 0; e < n_exp; ++e) {
+                uint8_t * slot = dst + (size_t)e * slab_b;
+                std::memcpy(slot,               src_g + (size_t)e * g_eb, g_eb);
+                std::memcpy(slot + g_eb,        src_u + (size_t)e * u_eb, u_eb);
+                std::memcpy(slot + g_eb + u_eb, src_d + (size_t)e * d_eb, d_eb);
+            }
         }
     }
 
@@ -693,90 +710,82 @@ void Qwen4Engine::run_cached_moe_dma(int il, int T) {
     const int n_used = (int)gguf_.config().n_expert_used; // 8
     const int total_slots = T * n_used;
 
-    // Wait ONLY on the router D2H event (GPU is simultaneously busy executing Shared Expert on stream_!)
-    HIP_CHECK(hipEventSynchronize(ev_router_));
+    // Zero-syscall coherent atomic poll on router completion (~1-2 us vs ~35-45 us hipEventSynchronize!)
+    // GPU is simultaneously busy executing Shared Expert on stream_!
+    const uint32_t target = router_poll_seq_ + (uint32_t)T;
+    const volatile uint32_t * flag_ptr = h_router_flag_coh_.as<const volatile uint32_t>();
+    uint64_t spins = 0;
+    while ((int32_t)(__atomic_load_n(flag_ptr, __ATOMIC_ACQUIRE) - target) < 0) {
+        __builtin_ia32_pause();
+        if (++spins == 500000000ULL) {
+            // Safety fallback if GPU ever took > 2s
+            HIP_CHECK(hipStreamSynchronize(stream_));
+            break;
+        }
+    }
+    router_poll_seq_ = target;
 
-    const int32_t * ids = h_router_ids_pin_.as<int32_t>();
-    void ** h_ptrs = h_exp_ptrs_pin_.as<void *>();
+    const int32_t * ids = h_router_ids_coh_.as<const int32_t>();
+    void ** h_ptrs = h_exp_ptrs_coh_.as<void *>() + (size_t)il * 3 * kCachedPtrStride;
     void ** h_g = h_ptrs + 0 * kCachedPtrStride;
     void ** h_u = h_ptrs + 1 * kCachedPtrStride;
     void ** h_d = h_ptrs + 2 * kCachedPtrStride;
 
-    const auto * host_g_base = L.ffn_gate_exps_host.as<uint8_t>();
-    const auto * host_u_base = L.ffn_up_exps_host.as<uint8_t>();
-    const auto * host_d_base = L.ffn_down_exps_host.as<uint8_t>();
-    auto * cache_g_base = moe_cache_.d_gate_pool.as<uint8_t>();
-    auto * cache_u_base = moe_cache_.d_up_pool.as<uint8_t>();
-    auto * cache_d_base = moe_cache_.d_down_pool.as<uint8_t>();
+    const auto * host_slab_base = L.ffn_exps_slab_host.as<uint8_t>();
+    auto * cache_slab_base      = moe_cache_.d_slab_pool.as<uint8_t>();
+    const size_t g_eb   = moe_cache_.gate_exp_bytes;
+    const size_t u_eb   = moe_cache_.up_exp_bytes;
+    const size_t slab_b = moe_cache_.slab_bytes;
 
     bool any_dma = false;
     for (int s = 0; s < total_slots; ++s) {
         const int exp_id = ids[s];
         bool hit = false;
         const int cslot = moe_cache_.find_or_evict(il, exp_id, hit);
-        uint8_t * dst_g = cache_g_base + (size_t)cslot * moe_cache_.gate_exp_bytes;
-        uint8_t * dst_u = cache_u_base + (size_t)cslot * moe_cache_.up_exp_bytes;
-        uint8_t * dst_d = cache_d_base + (size_t)cslot * moe_cache_.down_exp_bytes;
+        uint8_t * dst_slab = cache_slab_base + (size_t)cslot * slab_b;
         if (hit) {
             stats_.moe_cache_hits++;
         } else {
             stats_.moe_cache_misses++;
             any_dma = true;
-            HIP_CHECK(hipMemcpyAsync(dst_g, host_g_base + (size_t)exp_id * moe_cache_.gate_exp_bytes,
-                                     moe_cache_.gate_exp_bytes, hipMemcpyHostToDevice, dma_stream_));
-            HIP_CHECK(hipMemcpyAsync(dst_u, host_u_base + (size_t)exp_id * moe_cache_.up_exp_bytes,
-                                     moe_cache_.up_exp_bytes, hipMemcpyHostToDevice, dma_stream_));
-            HIP_CHECK(hipMemcpyAsync(dst_d, host_d_base + (size_t)exp_id * moe_cache_.down_exp_bytes,
-                                     moe_cache_.down_exp_bytes, hipMemcpyHostToDevice, dma_stream_));
+            // Contiguous 1-DMA slab copy (gate + up + down = 1.625 MiB in 1 descriptor instead of 3!)
+            HIP_CHECK(hipMemcpyAsync(dst_slab, host_slab_base + (size_t)exp_id * slab_b,
+                                     slab_b, hipMemcpyHostToDevice, dma_stream_));
         }
-        h_g[s] = dst_g;
-        h_u[s] = dst_u;
-        h_d[s] = dst_d;
+        h_g[s] = dst_slab;
+        h_u[s] = dst_slab + g_eb;
+        h_d[s] = dst_slab + g_eb + u_eb;
     }
 
+    // Flush coherent pointer writes to PCIe-visible memory before GPU post-MoE launch!
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
     if (any_dma) {
-        HIP_CHECK(hipMemcpyAsync(d_exp_ptrs_.ptr, h_exp_ptrs_pin_.ptr,
-                                 3 * kCachedPtrStride * sizeof(void *), hipMemcpyHostToDevice, dma_stream_));
         HIP_CHECK(hipEventRecord(ev_dma_, dma_stream_));
         HIP_CHECK(hipStreamWaitEvent(stream_, ev_dma_, 0));
-    } else {
-        // Zero cache misses in this layer: bypass dma_stream_ cross-stream barrier completely!
-        HIP_CHECK(hipMemcpyAsync(d_exp_ptrs_.ptr, h_exp_ptrs_pin_.ptr,
-                                 3 * kCachedPtrStride * sizeof(void *), hipMemcpyHostToDevice, stream_));
     }
+    // Zero-miss path: ZERO HIP memcpy & ZERO cross-stream barrier!
 }
 
 void Qwen4Engine::prefetch_moe_layer_async(int il, int buf_idx) {
     const auto & L = layers_[il];
-    const size_t slot_off = (size_t)buf_idx * 256;
-    const size_t g_bytes  = (size_t)256 * moe_cache_.gate_exp_bytes;
-    const size_t u_bytes  = (size_t)256 * moe_cache_.up_exp_bytes;
-    const size_t d_bytes  = (size_t)256 * moe_cache_.down_exp_bytes;
+    const size_t slot_off    = (size_t)buf_idx * 256;
+    const size_t layer_bytes = (size_t)256 * moe_cache_.slab_bytes;
 
+    // Single contiguous 416 MiB PCIe DMA for all 256 experts (gate+up+down)!
     HIP_CHECK(hipMemcpyAsync(
-        moe_cache_.d_gate_pool.as<uint8_t>() + slot_off * moe_cache_.gate_exp_bytes,
-        L.ffn_gate_exps_host.ptr, g_bytes, hipMemcpyHostToDevice, dma_stream_));
-    HIP_CHECK(hipMemcpyAsync(
-        moe_cache_.d_up_pool.as<uint8_t>() + slot_off * moe_cache_.up_exp_bytes,
-        L.ffn_up_exps_host.ptr, u_bytes, hipMemcpyHostToDevice, dma_stream_));
-    HIP_CHECK(hipMemcpyAsync(
-        moe_cache_.d_down_pool.as<uint8_t>() + slot_off * moe_cache_.down_exp_bytes,
-        L.ffn_down_exps_host.ptr, d_bytes, hipMemcpyHostToDevice, dma_stream_));
+        moe_cache_.d_slab_pool.as<uint8_t>() + slot_off * moe_cache_.slab_bytes,
+        L.ffn_exps_slab_host.ptr, layer_bytes, hipMemcpyHostToDevice, dma_stream_));
     HIP_CHECK(hipEventRecord(ev_prefill_dma_[buf_idx], dma_stream_));
 }
 
-void Qwen4Engine::run_cached_moe(int il, int T, bool router_already_copied) {
-    const int n_used = (int)gguf_.config().n_expert_used;
-    if (!router_already_copied) {
-        HIP_CHECK(hipMemcpyAsync(h_router_ids_pin_.ptr, d_router_ids_.ptr,
-                                 (size_t)T * n_used * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
-        HIP_CHECK(hipEventRecord(ev_router_, stream_));
-    }
+void Qwen4Engine::run_cached_moe(int il, int T, bool /*router_already_copied*/) {
     run_cached_moe_dma(il, T);
-
-    const auto * d_g = d_exp_ptrs_.as<const BlockIQ4_XS *>() + 0 * kCachedPtrStride;
-    const auto * d_u = d_exp_ptrs_.as<const BlockIQ4_XS *>() + 1 * kCachedPtrStride;
-    const auto * d_d = d_exp_ptrs_.as<const BlockQ4_K *>()   + 2 * kCachedPtrStride;
+    const int n_used = (int)gguf_.config().n_expert_used;
+    void * const * d_ptrs = h_exp_ptrs_coh_.dev_as<void *>() + (size_t)il * 3 * kCachedPtrStride;
+    const auto * d_g = reinterpret_cast<const BlockIQ4_XS * const *>(d_ptrs + 0 * kCachedPtrStride);
+    const auto * d_u = reinterpret_cast<const BlockIQ4_XS * const *>(d_ptrs + 1 * kCachedPtrStride);
+    const auto * d_d = reinterpret_cast<const BlockQ4_K * const *>(d_ptrs + 2 * kCachedPtrStride);
 
     launch_moe_iq4_xs_swiglu_q8_ptrs(d_g, d_u, d_cur_q8_.as<BlockQ8_1>(),
                                      d_moe_act_q8_.as<BlockQ8_1>(), 512, 2048, n_used, T, stream_);
@@ -883,15 +892,14 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
                L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_down_type,
                L.hc_ffn_up, L.hc_up_type, true, T);
 
-    // 5. Launch MoE Router FIRST so non-resident layers overlap router D2H + LRU + PCIe DMA with Shared Expert!
+    // 5. Launch MoE Router FIRST: for cached layers, write IDs directly to coherent pinned host RAM
+    //    + system-scope atomic increment so CPU polls in ~1-2 us with ZERO D2H memcpy or hipEventSynchronize!
+    const bool direct_host_router = (!L.moe_resident && copy_router_d2h);
     launch_moe_router_topk8(L.ffn_gate_inp.as<float>(), d_cur_f32_.as<float>(),
                             d_router_logits_.as<float>(), d_router_ids_.as<int32_t>(),
-                            d_router_ews_.as<float>(), H, (int)cfg.n_expert, T, stream_);
-    if (!L.moe_resident && copy_router_d2h) {
-        HIP_CHECK(hipMemcpyAsync(h_router_ids_pin_.ptr, d_router_ids_.ptr,
-                                 (size_t)T * cfg.n_expert_used * sizeof(int32_t),
-                                 hipMemcpyDeviceToHost, stream_));
-    }
+                            d_router_ews_.as<float>(), H, (int)cfg.n_expert, T, stream_,
+                            direct_host_router ? h_router_ids_coh_.dev_as<int32_t>() : nullptr,
+                            direct_host_router ? h_router_flag_coh_.dev_as<uint32_t>() : nullptr);
 }
 
 void Qwen4Engine::run_layer_shexp(int il, int T) {
@@ -920,9 +928,10 @@ void Qwen4Engine::run_layer_post_moe(int il, int T) {
     const int C  = (int)cfg.hc_count;
     const int LR = (int)cfg.hc_lowrank;
     const int n_used = (int)cfg.n_expert_used;
-    const auto * d_g = d_exp_ptrs_.as<const BlockIQ4_XS *>() + 0 * kCachedPtrStride;
-    const auto * d_u = d_exp_ptrs_.as<const BlockIQ4_XS *>() + 1 * kCachedPtrStride;
-    const auto * d_d = d_exp_ptrs_.as<const BlockQ4_K *>()   + 2 * kCachedPtrStride;
+    void * const * d_ptrs = h_exp_ptrs_coh_.dev_as<void *>() + (size_t)il * 3 * kCachedPtrStride;
+    const auto * d_g = reinterpret_cast<const BlockIQ4_XS * const *>(d_ptrs + 0 * kCachedPtrStride);
+    const auto * d_u = reinterpret_cast<const BlockIQ4_XS * const *>(d_ptrs + 1 * kCachedPtrStride);
+    const auto * d_d = reinterpret_cast<const BlockQ4_K * const *>(d_ptrs + 2 * kCachedPtrStride);
 
     launch_moe_iq4_xs_swiglu_q8_ptrs(d_g, d_u, d_cur_q8_.as<BlockQ8_1>(),
                                      d_moe_act_q8_.as<BlockQ8_1>(), 512, H, n_used, T, stream_);
@@ -942,9 +951,6 @@ void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
     const int LR = (int)cfg.hc_lowrank;
 
     run_layer_pre_router(il, pos0, T, d_pos0, save_snaps);
-    if (!L.moe_resident) {
-        HIP_CHECK(hipEventRecord(ev_router_, stream_));
-    }
     run_layer_shexp(il, T);
 
     if (L.moe_resident) {
@@ -1081,20 +1087,19 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
 
             HIP_CHECK(hipStreamWaitEvent(stream_, ev_prefill_dma_[buf], 0));
 
-            const size_t slot_off = (size_t)buf * 256;
-            const auto * d_g = reinterpret_cast<const BlockIQ4_XS *>(
-                moe_cache_.d_gate_pool.as<uint8_t>() + slot_off * moe_cache_.gate_exp_bytes);
-            const auto * d_u = reinterpret_cast<const BlockIQ4_XS *>(
-                moe_cache_.d_up_pool.as<uint8_t>()   + slot_off * moe_cache_.up_exp_bytes);
-            const auto * d_d = reinterpret_cast<const BlockQ4_K *>(
-                moe_cache_.d_down_pool.as<uint8_t>() + slot_off * moe_cache_.down_exp_bytes);
+            const uint8_t * buf_base = moe_cache_.d_slab_pool.as<uint8_t>()
+                                     + (size_t)buf * 256 * moe_cache_.slab_bytes;
+            const auto * d_g = reinterpret_cast<const BlockIQ4_XS *>(buf_base);
+            const auto * d_u = reinterpret_cast<const BlockIQ4_XS *>(buf_base + moe_cache_.gate_exp_bytes);
+            const auto * d_d = reinterpret_cast<const BlockQ4_K *>(buf_base + moe_cache_.gate_exp_bytes + moe_cache_.up_exp_bytes);
 
             launch_moe_prefill_grouped(
                 d_g, d_u, d_d,
                 d_cur_q8_.as<BlockQ8_1>(), d_router_ids_.as<int32_t>(), d_router_ews_.as<float>(),
                 d_shexp_out_.as<float>(), d_moe_act_q8_.as<BlockQ8_1>(), d_branch_out_.as<float>(),
                 d_exp_counts_.as<int32_t>(), d_exp_offsets_.as<int32_t>(), d_grouped_slots_.as<int32_t>(),
-                512, H, (int)cfg.n_expert, (int)cfg.n_expert_used, T, stream_);
+                512, H, (int)cfg.n_expert, (int)cfg.n_expert_used, T, stream_,
+                moe_cache_.slab_bytes);
 
             launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
                                    d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
@@ -1135,7 +1140,6 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
                     cached_graph_ready_[il][T] = true;
                 }
                 HIP_CHECK(hipGraphLaunch(cached_pre_graphs_[il][T], stream_));
-                HIP_CHECK(hipEventRecord(ev_router_, stream_));
                 HIP_CHECK(hipGraphLaunch(cached_shexp_graphs_[il][T], stream_));
                 run_cached_moe_dma(il, T);
                 HIP_CHECK(hipGraphLaunch(cached_post_graphs_[il][T], stream_));
