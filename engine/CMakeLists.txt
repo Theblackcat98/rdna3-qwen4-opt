@@ -22,8 +22,9 @@ target_compile_options(qwen4_core PRIVATE -O3 -Wall -Wextra -Wno-unused-paramete
 add_library(qwen4_kernels STATIC
     src/kernels_quant.hip
     src/kernels_fused.hip
+    src/kernels_attn_gdn.hip
 )
-set_source_files_properties(src/kernels_quant.hip src/kernels_fused.hip PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/kernels_quant.hip src/kernels_fused.hip src/kernels_attn_gdn.hip PROPERTIES LANGUAGE HIP)
 target_include_directories(qwen4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(qwen4_kernels PUBLIC qwen4_core hip::device)
 target_compile_options(qwen4_kernels PRIVATE
@@ -46,6 +47,14 @@ target_compile_options(test_kernels PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
 )
 
+add_executable(test_attn_gdn tests/test_attn_gdn.hip)
+set_source_files_properties(tests/test_attn_gdn.hip PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_attn_gdn PRIVATE qwen4_kernels hip::device)
+target_compile_options(test_attn_gdn PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
+)
+
 enable_testing()
 add_test(NAME gguf_vram_smoke COMMAND test_gguf_vram)
 add_test(NAME kernels_unit_bench COMMAND test_kernels)
+add_test(NAME attn_gdn_ple_unit COMMAND test_attn_gdn)

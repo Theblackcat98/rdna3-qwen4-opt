@@ -442,10 +442,11 @@ int main() {
         qwen4::DeviceBuffer d_wr(tr.nbytes);
         HIP_CHECK(hipMemcpy(d_wr.ptr, gguf.tensor_data(tr), tr.nbytes, hipMemcpyHostToDevice));
         auto h_x = make_x(K, 1);
-        qwen4::DeviceBuffer d_x(K * sizeof(float)), d_ids(8 * sizeof(int32_t)), d_ews(8 * sizeof(float));
+        qwen4::DeviceBuffer d_x(K * sizeof(float)), d_logits(E * sizeof(float));
+        qwen4::DeviceBuffer d_ids(8 * sizeof(int32_t)), d_ews(8 * sizeof(float));
         HIP_CHECK(hipMemcpy(d_x.ptr, h_x.data(), d_x.bytes, hipMemcpyHostToDevice));
 
-        qwen4::launch_moe_router_topk8(d_wr.as<float>(), d_x.as<float>(), d_ids.as<int32_t>(), d_ews.as<float>(), K, E, 1, stream);
+        qwen4::launch_moe_router_topk8(d_wr.as<float>(), d_x.as<float>(), d_logits.as<float>(), d_ids.as<int32_t>(), d_ews.as<float>(), K, E, 1, stream);
         std::vector<int32_t> g_ids(8); std::vector<float> g_ews(8);
         HIP_CHECK(hipMemcpy(g_ids.data(), d_ids.ptr, 8 * sizeof(int32_t), hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(g_ews.data(), d_ews.ptr, 8 * sizeof(float), hipMemcpyDeviceToHost));
@@ -472,7 +473,7 @@ int main() {
             r_ews[k] = logits[idx[k]] / wsum;
         }
         double us_rt = bench_us(stream, [&]() {
-            qwen4::launch_moe_router_topk8(d_wr.as<float>(), d_x.as<float>(), d_ids.as<int32_t>(), d_ews.as<float>(), K, E, 1, stream);
+            qwen4::launch_moe_router_topk8(d_wr.as<float>(), d_x.as<float>(), d_logits.as<float>(), d_ids.as<int32_t>(), d_ews.as<float>(), K, E, 1, stream);
         });
         if (!id_ok) all_ok = false;
         check("Fused Router 256->Top8 (ids OK)", r_ews, g_ews, 0.99999, us_rt, (double)tr.nbytes / 1e9);

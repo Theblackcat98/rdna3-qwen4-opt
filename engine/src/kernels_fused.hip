@@ -34,22 +34,31 @@ __device__ __forceinline__ float warp_max32(float v) {
 }
 
 __global__ __launch_bounds__(128)
-void kernel_quantize_q8_1(const float * __restrict__ x, BlockQ8_1 * __restrict__ out, int n_blocks) {
+void kernel_quantize_q8_1(
+    const float * __restrict__ x, BlockQ8_1 * __restrict__ out,
+    int K, int T, int x_stride_floats, bool pre_silu)
+{
+    const int nb_tok  = K >> 5;
     const int wave_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
-    const int b       = blockIdx.x * 4 + wave_id;
-    if (b >= n_blocks) return;
+    const int b_glob  = blockIdx.x * 4 + wave_id;
+    if (b_glob >= nb_tok * T) return;
 
-    const float v = x[(size_t)b * 32 + lane];
+    const int tok = b_glob / nb_tok;
+    const int b   = b_glob - tok * nb_tok;
+    float v = x[(size_t)tok * x_stride_floats + b * 32 + lane];
+    if (pre_silu) {
+        v = v / (1.0f + __expf(-v));
+    }
     const float amax = warp_max32(fabsf(v));
     const float d = amax / 127.0f;
     const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
     const int q = max(-127, min(127, __float2int_rn(v * inv_d)));
-    out[b].qs[lane] = (int8_t)q;
+    out[b_glob].qs[lane] = (int8_t)q;
     const float q_sum = warp_sum32((float)q);
     if (lane == 0) {
-        out[b].d = f32_to_fp16(d);
-        out[b].s = f32_to_fp16(d * q_sum);
+        out[b_glob].d = f32_to_fp16(d);
+        out[b_glob].s = f32_to_fp16(d * q_sum);
     }
 }
 
@@ -211,15 +220,16 @@ void kernel_router_softmax_topk8(
     }
 }
 
+// Exact Qwen4 HC pre_gated: mixed[t, i] = (1/C) * sum_c xn[t, c, i] * sigmoid(gate[t, c, i])
 __global__ __launch_bounds__(256)
-void kernel_hc_pre(
-    const float * __restrict__ h_stream,
-    const float * __restrict__ alpha_pre,
+void kernel_hc_pre_gated(
+    const float * __restrict__ xn,
+    const float * __restrict__ gate,
     float * __restrict__ x_out,
     BlockQ8_1 * __restrict__ x_out_q8,
     int H, int C)
 {
-    const int tok = blockIdx.y;
+    const int tok     = blockIdx.y;
     const int wave_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int b       = blockIdx.x * 8 + wave_id;
@@ -227,14 +237,20 @@ void kernel_hc_pre(
     if (b >= nb) return;
 
     const int idx = b * 32 + lane;
-    const float * hs = h_stream + (size_t)tok * C * H;
-    const float * ap = alpha_pre + (size_t)tok * C;
+    const float * xt = xn   + (size_t)tok * C * H;
+    const float * gt = gate + (size_t)tok * C * H;
 
     float sum = 0.0f;
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
-        if (c < C) sum += ap[c] * hs[(size_t)c * H + idx];
+        if (c < C) {
+            const float g = gt[(size_t)c * H + idx];
+            const float sig = 1.0f / (1.0f + __expf(-g));
+            sum += xt[(size_t)c * H + idx] * sig;
+        }
     }
+    sum *= (1.0f / (float)C);
+
     if (x_out) x_out[(size_t)tok * H + idx] = sum;
     if (x_out_q8) {
         const float amax = warp_max32(fabsf(sum));
@@ -251,35 +267,157 @@ void kernel_hc_pre(
     }
 }
 
+// Exact Qwen4 HC post combine: res_hc[t, c, i] += block_out[t, i] * (2 * sigmoid(inject[t, c]))
 __global__ __launch_bounds__(256)
-void kernel_hc_post_add(
-    float * __restrict__ h_stream,
-    const float * __restrict__ y_branch,
-    const float * __restrict__ hc_up,
-    const float * __restrict__ beta_raw,
-    int H, int C)
+void kernel_hc_post_combine(
+    float * __restrict__ res_hc,
+    const float * __restrict__ block_out,
+    const float * __restrict__ lo_inject,
+    int lo_stride, int inject_off, int H, int C)
 {
     const int tok = blockIdx.y;
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= H) return;
 
-    const float yb = y_branch[(size_t)tok * H + idx];
-    float * hs = h_stream + (size_t)tok * C * H;
-    const float * hu = hc_up + (size_t)tok * C * H;
-    const float * br = beta_raw + (size_t)tok * C;
+    const float yb = block_out[(size_t)tok * H + idx];
+    float * hs = res_hc + (size_t)tok * C * H;
+    const float * inj = lo_inject + (size_t)tok * lo_stride + inject_off;
 
-    for (int c = 0; c < C; ++c) {
-        const float gate = 2.0f / (1.0f + __expf(-br[c]));
-        hs[(size_t)c * H + idx] += gate * yb + hu[(size_t)c * H + idx];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        if (c < C) {
+            const float w = 2.0f / (1.0f + __expf(-inj[c]));
+            hs[(size_t)c * H + idx] += yb * w;
+        }
+    }
+}
+
+// Shared-expert sigmoid gate: shexp_out[t, i] *= sigmoid(dot(w, x[t]))
+__global__ __launch_bounds__(256)
+void kernel_shexp_gate_scale(
+    const float * __restrict__ w,
+    const float * __restrict__ x,
+    float * __restrict__ shexp_out,
+    int H)
+{
+    __shared__ float s_wave[8];
+    const int tok     = blockIdx.x;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+
+    const float * xt = x + (size_t)tok * H;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < H; i += 256) {
+        acc += w[i] * xt[i];
+    }
+    acc = warp_sum32(acc);
+    if (lane == 0) s_wave[wave_id] = acc;
+    __syncthreads();
+
+    if (wave_id == 0) {
+        float tot = (lane < 8) ? s_wave[lane] : 0.0f;
+        tot = warp_sum32(tot);
+        if (lane == 0) s_wave[0] = 1.0f / (1.0f + __expf(-tot));
+    }
+    __syncthreads();
+    const float g = s_wave[0];
+
+    float * yt = shexp_out + (size_t)tok * H;
+    for (int i = threadIdx.x; i < H; i += 256) {
+        yt[i] *= g;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void kernel_hc_init(const float * __restrict__ embd, float * __restrict__ res_hc, int H, int C) {
+    const int tok = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= H) return;
+    const float v = embd[(size_t)tok * H + idx];
+    float * dst = res_hc + (size_t)tok * C * H;
+    for (int c = 0; c < C; ++c) dst[(size_t)c * H + idx] = v;
+}
+
+__global__ __launch_bounds__(128)
+void kernel_mtp_eh_concat_q8(
+    const float * __restrict__ e_norm,
+    const float * __restrict__ h_norm,
+    BlockQ8_1 * __restrict__ eh_q8,
+    int H, int C, int T)
+{
+    const int nb_vec  = (2 * H) >> 5;
+    const int nb_half = H >> 5;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int b_glob  = blockIdx.x * 4 + wave_id;
+    if (b_glob >= T * C * nb_vec) return;
+
+    const int vec = b_glob / nb_vec;
+    const int b   = b_glob - vec * nb_vec;
+    const int tok = vec / C;
+    const int c   = vec - tok * C;
+
+    float v;
+    if (b < nb_half) {
+        v = e_norm[(size_t)tok * H + b * 32 + lane];
+    } else {
+        v = h_norm[((size_t)tok * C + c) * H + (b - nb_half) * 32 + lane];
+    }
+    const float amax = warp_max32(fabsf(v));
+    const float d = amax / 127.0f;
+    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int q = max(-127, min(127, __float2int_rn(v * inv_d)));
+    eh_q8[b_glob].qs[lane] = (int8_t)q;
+    const float q_sum = warp_sum32((float)q);
+    if (lane == 0) {
+        eh_q8[b_glob].d = f32_to_fp16(d);
+        eh_q8[b_glob].s = f32_to_fp16(d * q_sum);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void kernel_argmax_f32(
+    const float * __restrict__ logits,
+    int32_t * __restrict__ out_id,
+    float * __restrict__ out_val,
+    int V)
+{
+    __shared__ float   s_val[256];
+    __shared__ int32_t s_idx[256];
+    const int tid = threadIdx.x;
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int i = tid; i < V; i += 256) {
+        const float v = logits[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
+            s_val[tid] = s_val[tid + stride];
+            s_idx[tid] = s_idx[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *out_id = s_idx[0];
+        if (out_val) *out_val = s_val[0];
     }
 }
 
 } // namespace
 
-void launch_quantize_q8_1(const float * x, BlockQ8_1 * out, int K, int T, hipStream_t stream) {
+void launch_quantize_q8_1(
+    const float * x, BlockQ8_1 * out, int K, int T, hipStream_t stream,
+    int x_stride_floats, bool pre_silu)
+{
+    if (x_stride_floats <= 0) x_stride_floats = K;
     const int n_blocks = (K >> 5) * T;
     dim3 grid((n_blocks + 3) / 4), block(128);
-    hipLaunchKernelGGL(kernel_quantize_q8_1, grid, block, 0, stream, x, out, n_blocks);
+    hipLaunchKernelGGL(kernel_quantize_q8_1, grid, block, 0, stream,
+                       x, out, K, T, x_stride_floats, pre_silu);
 }
 
 void launch_rmsnorm_q8_1(
@@ -291,31 +429,57 @@ void launch_rmsnorm_q8_1(
                        x, w, out_f32, out_q8, D, n_groups, eps, w_group_stride);
 }
 
-void launch_hc_pre(
-    const float * h_stream, const float * alpha_pre,
+void launch_hc_pre_gated(
+    const float * xn, const float * gate,
     float * x_out, BlockQ8_1 * x_out_q8, int H, int C, int T, hipStream_t stream) {
     const int nb = H >> 5;
     dim3 grid((nb + 7) / 8, T), block(256);
-    hipLaunchKernelGGL(kernel_hc_pre, grid, block, 0, stream, h_stream, alpha_pre, x_out, x_out_q8, H, C);
+    hipLaunchKernelGGL(kernel_hc_pre_gated, grid, block, 0, stream, xn, gate, x_out, x_out_q8, H, C);
 }
 
-void launch_hc_post_add(
-    float * h_stream, const float * y_branch, const float * hc_up, const float * beta_raw,
-    int H, int C, int T, hipStream_t stream) {
+void launch_hc_post_combine(
+    float * res_hc, const float * block_out, const float * lo_inject,
+    int lo_stride, int inject_off, int H, int C, int T, hipStream_t stream) {
     dim3 grid((H + 255) / 256, T), block(256);
-    hipLaunchKernelGGL(kernel_hc_post_add, grid, block, 0, stream, h_stream, y_branch, hc_up, beta_raw, H, C);
+    hipLaunchKernelGGL(kernel_hc_post_combine, grid, block, 0, stream,
+                       res_hc, block_out, lo_inject, lo_stride, inject_off, H, C);
+}
+
+void launch_shexp_gate_scale(
+    const float * w_gate_inp, const float * x, float * shexp_out,
+    int H, int T, hipStream_t stream) {
+    dim3 grid(T), block(256);
+    hipLaunchKernelGGL(kernel_shexp_gate_scale, grid, block, 0, stream, w_gate_inp, x, shexp_out, H);
+}
+
+void launch_hc_init(const float * embd, float * res_hc, int H, int C, int T, hipStream_t stream) {
+    dim3 grid((H + 255) / 256, T), block(256);
+    hipLaunchKernelGGL(kernel_hc_init, grid, block, 0, stream, embd, res_hc, H, C);
+}
+
+void launch_mtp_eh_concat_q8(
+    const float * e_norm, const float * h_norm, BlockQ8_1 * eh_q8,
+    int H, int C, int T, hipStream_t stream) {
+    const int n_blocks = ((2 * H) >> 5) * C * T;
+    dim3 grid((n_blocks + 3) / 4), block(128);
+    hipLaunchKernelGGL(kernel_mtp_eh_concat_q8, grid, block, 0, stream, e_norm, h_norm, eh_q8, H, C, T);
 }
 
 void launch_moe_router_topk8(
     const float * w_router, const float * x,
-    int32_t * out_ids, float * out_weights,
+    float * logits_scratch, int32_t * out_ids, float * out_weights,
     int K, int n_expert, int T, hipStream_t stream) {
-    // Scratch logits buffer (static device alloc of 256 * 8 floats = 8 KB; graph-capture safe!)
-    static DeviceBuffer s_logits(256 * 8 * sizeof(float));
     dim3 g1((n_expert + 7) / 8, T), b1(128);
-    hipLaunchKernelGGL(kernel_router_logits, g1, b1, 0, stream, w_router, x, s_logits.as<float>(), K, n_expert);
+    hipLaunchKernelGGL(kernel_router_logits, g1, b1, 0, stream,
+                       w_router, x, logits_scratch, K, n_expert);
     dim3 g2(T), b2(256);
-    hipLaunchKernelGGL(kernel_router_softmax_topk8, g2, b2, 0, stream, s_logits.as<float>(), out_ids, out_weights, n_expert);
+    hipLaunchKernelGGL(kernel_router_softmax_topk8, g2, b2, 0, stream,
+                       logits_scratch, out_ids, out_weights, n_expert);
+}
+
+void launch_argmax_f32(
+    const float * logits, int32_t * out_id, float * out_val, int V, hipStream_t stream) {
+    hipLaunchKernelGGL(kernel_argmax_f32, dim3(1), dim3(256), 0, stream, logits, out_id, out_val, V);
 }
 
 } // namespace qwen4
