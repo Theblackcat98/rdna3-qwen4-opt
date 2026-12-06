@@ -60,6 +60,7 @@ cmake --build build-vulkan --target llama-server test-backend-ops -j "$(nproc)"
 ```
 
 ## Reports & Benchmarks
+- [Complete Engineering Journey (Crash Forensics → Phase 0–3 → Bespoke HIP Plan)](docs/journey.md)
 - [Phase 0 Baseline & Profiling Report](results/phase0-report.md)
 - [Phase 1 & 2 Optimization Report](results/phase1-2-report.md)
 - [Phase 3 MTP & MoE Cache/Fit Report](results/phase3-report.md)
