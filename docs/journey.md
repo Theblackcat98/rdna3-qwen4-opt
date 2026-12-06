@@ -100,15 +100,40 @@ Running the initial `qwen4-35b-a3b` launcher crashed the entire Linux GNOME Wayl
 
 ---
 
-## Stage 4 (Next) — Bespoke C++20/HIP RDNA3 Engine (`engine/`)
+## Phase 4 — Bespoke C++20/HIP RDNA3 Inference Engine (`engine/`)
+
+- **Commits**: `fc43c9a` (Milestone 0), `3d975e8` (Milestone 1), `9f561df` (Milestone 2a), `df7a6ef` (Milestone 2b+3a), `25479b4` (Milestone 3b)
+- **Report**: [results/phase4-hip-engine-report.md](file:///home/nick/Documents/Models/rdna3-qwen4-opt/results/phase4-hip-engine-report.md)
+- **Source**: [engine/](file:///home/nick/Documents/Models/rdna3-qwen4-opt/engine) (standalone CMake/HIP project, zero `llama.cpp` runtime dependency, reads local multi-shard `UD-IQ4_XS` GGUF directly)
 
 ### Roofline Motivation (Comparing Against `satellitedown/qwengine`)
-- `Qwen4-35B-A3B UD-IQ4_XS` reads `~3.16 GB` of active weights per single decode token.
-- At `100 t/s` non-MTP (`10.0 ms/tok`), `llama.cpp` Vulkan is utilizing **`~40%` (`~316 GB/s`)** of the RX 7900 XT's `800 GB/s` GDDR6 bandwidth: `~5.3 ms` is actual VRAM streaming and `~4.7 ms` is remaining per-op dispatch/barrier overhead + `moe_cache` sync splits.
-- A dedicated **C++20 / HIP (`gfx1100`, ROCm 7.1)** engine specifically for `Qwen4-35B-A3B` removes `llama.cpp`'s generic graph overhead via:
-  1. **Direct multi-shard GGUF v3 loading** (reuses local `UD-IQ4_XS` shards — no 46 GB re-download).
-  2. **Pre-recorded `hipGraph` decode & verify replay** (near-zero launch overhead across all 40 layers).
-  3. **Mega-fused RDNA3 Wave32/Wave64 HIP kernels** (`v_dot4_i32_i8` / `v_dot2_f32_f16`, fused RMSNorm+Q8_1, fused Gate+Up+SwiGLU, fused GDN recurrent step, fused QSA + Lightning Indexer).
-  4. **`T=1..8` expert-deduplicated MoE verify kernel** + **80 MiB Infinity-Cache-resident 32K draft LM head** (cuts draft LM head read from `418 MB` → `~55 MB`).
-  5. **Overlapped async pinned `hipHostMalloc` MoE cache** for `64K` and `256K` context within the safe `18.3 GiB` display-GPU VRAM budget.
-- **Target**: Sustained **`150–200+ t/s` at `256K` context** and **`220–320+ t/s` at `64K` context** (with DFlash2 extensibility toward `~400+ t/s`).
+- `Qwen4-35B-A3B UD-IQ4_XS` reads `~3.1 GiB` of active weights/state per single decode token (`3.88 ms` theoretical 800 GB/s GDDR6 floor).
+- Even after 6 Vulkan patches, `llama.cpp` still paid generic graph/barrier overhead and `moe_cache` sync splits at `256K` (`113.99 / 92.02 t/s`).
+- We built a dedicated **C++20 / HIP (`gfx1100`)** engine from scratch tailored exclusively to `Qwen4-35B-A3B` and the RX 7900 XT (42 WGPs, 80 MiB Infinity Cache, 20 GiB display GPU).
+
+### Milestones Implemented
+1. **Milestone 0 (`fc43c9a`) — Core GGUF Loader & `VramGuard`**:
+   - Multi-shard GGUF v3 `mmap` parser (`4.99 ms` load, 912 tensors across 2 shards) with `MADV_RANDOM` on shard 2 (`per_layer_token_embd.weight`) to prevent 128 KiB Linux readahead disk thrashing (`3.93 → 74.8 t/s` cold!).
+   - Hardware-enforced `VramGuard` reading live `/sys/class/drm/card1/device/mem_info_vram_used`, keeping `>= 1,536–1,792 MiB` physical free VRAM for GNOME Wayland at all times.
+2. **Milestone 1 (`3d975e8`) — Wave32 RDNA3 (`__builtin_amdgcn_sudot4`) Quantized Kernels**:
+   - `Q8_0` (`622 GB/s`), `Q5_K`, `Q6_K` (`702 GB/s` full 248K head, **`970–1,004 GB/s`** 32K Infinity-Cache draft head), zero-loop `Q6_K shortk256 + PRE_SILU` (`10.4 µs`), `BF16`, warp-parallel Top-8 router (`10.7 µs`), fused MoE `IQ4_XS` Gate+Up+SwiGLU→`Q8_1` (`T=2..4` 256-thread expert deduplication) + `Q4_K` Down+Reduce.
+3. **Milestone 2a (`9f561df`) — Exact Qwen4 Sequence Mixers (`kernels_attn_gdn.hip`)**:
+   - GDN Conv1D + SiLU + L2-Norm + 128-WG state-in-registers DeltaNet + RMSNorm + `sigmoid(Z)`→`Q8_1` (`cos_y=0.999982`, `cos_S=1.000000`, `31.4 / 47.4 µs`).
+   - QSA Lightning Indexer (block-4 k-pool + 16-slot raw ring buffer saving `640 MiB` VRAM at 256K) + TRUE sparse block-gather Flash Attention (`Q4_0`/`Q8_0` KV) up to 256K.
+   - Layer-1 PLE N-Gram Engram injection + dilated causal conv (`k=4, d=3`, `cos=1.000000`, `14.2 µs`).
+4. **Milestone 2b + 3a (`df7a6ef`) — Full 40-Layer + `blk.40` MTP Engine, LRU MoE Cache, `hipGraph`, & Zero-Replay Rollback**:
+   - Auto-sized resident MoE layers (`28/40` @ 64K, `24/40` @ 256K `Q4_0`) + GPU MoE LRU Cache (`1,278–1,500` slots, **`93.5–96.8%` VRAM hit rate**) with overlapped Router→Shared Expert→async `dma_stream_`.
+   - Zero-replay O(1) GDN/PLE state snapshots (`~85 µs` D2D restore on MTP rejection vs `14 ms` replay) + `48K` Infinity-Cache draft LM head (`0.67 ms/draft`).
+   - `hipGraph` capture for all resident trunk layers (`d_pos0_`) and `blk.40` MTP ping-pong steps.
+   - Exact end-to-end token parity verified in `test_parity` (`"The capital of France is"` → `" Paris"`, 100% identical 64-token greedy output `T=1` vs `MTP-3`).
+5. **Milestone 3b (`25479b4`) — Final RDNA3 Optimization Wave**:
+   - **16-lanes/superblock `Q5_K` LDS GEMV & zero-loop `Q4_K` `K=512` MoE Down** (2 superblocks/step, `uint2` 64-bit loads, chained `2× sdot4`, branchless `unpack_k4_scales_pair`, `#pragma unroll 1`): cut `Q5_K T=4` from `90 → 57.7 µs` (`1.74 TMAC/s`!) and `MoE DEDUP T=4` from `81.7 → 74.9 µs`.
+   - **Fused `Q8_0` Shared-Expert SwiGLU→`BlockQ8_1`** (eliminates 40 quantize launches/step).
+   - **Exact 2-Pass FP16 64-WG Radix Top-512 + Single-Pass Emit** for 256K Lightning Indexer (`173.6 → 115.0 µs` at 250K context).
+   - **Cached-layer `hipGraph` capture** (`pre-router` + `shexp` + `post-MoE`) + **zero-barrier cache-hit fast path** (skips `dma_stream_`/`ev_dma_` on zero-miss layers, `+12 t/s`!).
+
+### Final Phase 4 Headline Results (Zero Crashes, `1.5–1.8 GiB` Free VRAM)
+- **`64K Q4_0` `MTP-2`**: **`152.70–154.59 t/s` code / `141.98 t/s` prose** (`T=1`: **`95.4–96.3 t/s`**) — beats patched `llama.cpp` Vulkan by **`+8.5%` code / `+30.4%` prose** (`2.59×` over stock HIP!).
+- **`256K Q4_0` `MTP-2` (`synth_ctx=0`)**: **`144.50 t/s` code / `136.39 t/s` prose** (`T=1`: **`92.4–94.1 t/s`**) — beats patched `llama.cpp` Vulkan 256K by **`+26.8%` code / `+48.2%` prose**!
+- **`256K Q4_0` `MTP-2` (`synth_ctx=250,000` FULL 250K Populated KV!)**: **`116.66 t/s` code / `112.84 t/s` ChatML / `95.13 t/s` prose** (`T=1`: `75.7–77.3 t/s`), with full 62.5K-block indexing + 2,048-token sparse attention adding only `+3.1 ms/verify`.
+- **`256K Q8_0` `MTP-2`**: **`127.45 / 102.17 t/s`** (`synth_ctx=0`) and **`106.17 / 99.26 t/s`** (`synth_ctx=250,000` FULL 250K!).

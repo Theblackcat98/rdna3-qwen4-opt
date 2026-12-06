@@ -1,26 +1,47 @@
 # rdna3-qwen4-opt
 
-RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT, Mesa RADV Vulkan) kernel optimizations, graph fusions, MTP speculative decoding & MoE cache/fit optimizations for **`Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS`) in `llama.cpp`.
+RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS`):
+1. **Phases 0–3 (`patches/0001`–`0006`)**: Mesa RADV Vulkan kernel fusions, multi-token MTP verify fusions, and `llama_moe_cache` / `fit.cpp` patches for `llama.cpp`.
+2. **Phase 4 (`engine/`)**: Standalone **bespoke C++20/HIP (`gfx1100`) inference engine** reading local multi-shard `UD-IQ4_XS` GGUF files directly — Wave32 `sudot4` quantized kernels, 16-lanes/superblock `Q5_K`/`Q4_K`, full `hipGraph` capture (resident + cached layers + `blk.40` MTP), 48K Infinity-Cache draft LM head, GPU MoE LRU cache (`94–97%` hit), zero-replay O(1) MTP rollback, and exact 2-pass FP16 256K Lightning Indexer + Sparse Flash Attention.
 
-## Results Summary (`Qwen4-35B-A3B UD-IQ4_XS` on RX 7900 XT 20 GiB)
+## Results Summary (`Qwen4-35B-A3B UD-IQ4_XS` on RX 7900 XT 20 GiB Display GPU)
 
-| Stage / Profile (`Vulkan0` RADV unless noted) | Code (`t=0` / `t=0.6`) | Prose (`t=0` / `t=0.6`) | Peak VRAM | vs HIP Baseline |
+| Stage / Engine / Profile | Code (`t=0` / `t=0.6`) | Prose (`t=0` / `t=0.6`) | Peak VRAM | vs Stock HIP |
 |---|---:|---:|---:|---:|
-| Phase 0 HIP Baseline (`ROCm0`, `64K q8_0`) | — / `59.69` | — / `55.76` | 19,395 MiB | `1.00×` |
-| Phase 0 Vulkan (`64K q4_0`, unoptimized) | — / `76.04` | — / `74.82` | 19,111 MiB | `+27.4% / +34.2%` |
+| Phase 0 Stock `llama.cpp` HIP (`ROCm0`, `64K q8_0`) | — / `59.69` | — / `55.76` | 19,395 MiB | `1.00×` |
+| Phase 0 Stock `llama.cpp` Vulkan (`64K q4_0`) | — / `76.04` | — / `74.82` | 19,111 MiB | `+27.4% / +34.2%` |
 | Pre-Phase-3 Vulkan MTP3 (`64K q4_0`, `mc=1024`) | `28.39` / — | `24.31` / — | 18,547 MiB | `-52.4% / -56.4%` |
-| Phase 1–2 Vulkan (`64K q4_0`, `mc=1536`, non-MTP) | `89.82` / `90.04` | — / `84.15` | 19,207 MiB | `+50.8% / +50.9%` |
-| **Phase 3 `64K q4_0` Non-MTP (`mc=1536`, `lm=none`)** | **`99.42` / `97.01`** | **`100.19` / `92.34`** | 18,922 MiB | **`+66.6% / +79.7%`** |
-| **Phase 3 `64K q4_0` MTP2 (`mc=3072`, `lm=none`)** | **`142.48` / `136.08`** | **`108.88` / `95.90`** | **19,120 MiB** | **`+138.7% / +95.3%` (`2.39×`)** |
-| **Phase 3 `64K q4_0` MTP3 (`mc=3072`, `lm=none`)** | **`137.06` / `121.74`** | **`106.50` / `90.12`** | 19,129 MiB | **`+129.6% / +91.0%`** |
-| **Phase 3 `64K q4_0` MTP3 (`think`, 512 tok)** | — / **`113.73`** | — | 19,120 MiB | `+90.5%` |
-| **Phase 3 `64K q8_0` MTP3 (`mc=3072`, `lm=none`)** | **`130.81` / `126.23`** | **`96.94` / `89.30`** | 19,140 MiB | `+119.1% / +73.9%` |
-| **Phase 3 `128K q4_0` MTP3 (`mc=3072`, `lm=none`)** | **`131.81` / `130.58`** | **`102.92` / `106.57`** | 18,915 MiB | `+120.8% / +84.6%` |
-| **Phase 3 `256K q8_0` MTP3 (`mc=3072`, `lm=none`)** | **`113.99` / `113.26`** | **`92.02` / `92.03`** | **19,127 MiB** | **`+91.0% / +65.0%`** |
+| Phase 3 Patched `llama.cpp` Vulkan `64K q4_0` Non-MTP | `99.42` / `97.01` | `100.19` / `92.34` | 18,922 MiB | `+66.6% / +79.7%` |
+| Phase 3 Patched `llama.cpp` Vulkan `64K q4_0` MTP2 | `142.48` / `136.08` | `108.88` / `95.90` | 19,120 MiB | `+138.7% / +95.3%` |
+| Phase 3 Patched `llama.cpp` Vulkan `256K q8_0` MTP3 (`ctx=0`) | `113.99` / `113.26` | `92.02` / `92.03` | 19,127 MiB | `+91.0% / +65.0%` |
+| **Phase 4 Bespoke HIP Engine `64K Q4_0` MTP2 (`1792 MiB` free)** | **`152.70`** / — | **`141.98`** / — | **18,692 MiB** | **`+155.8% / +154.6%` (`2.56×`)** |
+| **Phase 4 Bespoke HIP Engine `64K Q4_0` MTP2 (`1536 MiB` free)** | **`154.59`** / — | **`133.36`** / — | **18,947 MiB** | **`+159.0%` (`2.59×`)** |
+| **Phase 4 Bespoke HIP Engine `256K Q4_0` MTP2 (`synth_ctx=0`)** | **`144.50`** / — | **`136.39`** / — | **18,695 MiB** | **`+142.1% / +144.6%` (`+27–48%` vs Vulkan 256K)** |
+| **Phase 4 Bespoke HIP Engine `256K Q4_0` MTP2 (`250K` POPULATED!)** | **`116.66`** / — | **`95.13`** / — | **18,695 MiB** | **True 250K KV populated (`112.84 t/s` ChatML)** |
+| **Phase 4 Bespoke HIP Engine `256K Q8_0` MTP2 (`0` / `250K` KV)** | **`127.45`** / **`106.17`** | **`102.17`** / **`99.26`** | **18,707 MiB** | **`+11.8%` vs Vulkan 256K `q8_0`** |
 
-- **490+ GPU kernel dispatches/token eliminated** on single-token decode (`12.48 ms → 10.08 ms`), and **-36.0% GPU verify-pass time** at `n=4` (`682 µs → 436 µs/layer`).
-- **5.0× MTP speedup** (`28.4 → 142.5 t/s` code, `24.3 → 108.9 t/s` prose) by pinning `blk.40` NextN on GPU, eliminating uncached partial-MoE CPU spills when `moe-cache` is active, staging unpinned `mmap` transfers asynchronously, and enabling all multi-token `n=2..4` fusions.
-- **100% verified**: `test-backend-ops test -b Vulkan0` PASS (**640/640** on `MUL_MAT`, `MUL_MAT_ID`, `SWIGLU` plus `RMS_NORM`, `SIGMOID`, `SOFTPLUS`, `MUL`, `ADD`); cross-backend `temp=0` token match vs HIP `ROCm0`.
+- **Zero desktop crashes** across 100+ runs on a single display-attached RX 7900 XT (`VramGuard` enforces `>= 1.5–1.77 GiB` live physical free VRAM via `sysfs`).
+- **100% verified**: `test_gguf_vram`, `test_kernels`, `test_attn_gdn`, and `test_parity` (100% exact greedy token parity `T=1` vs `MTP-3`) ALL PASS; `llama.cpp` `test-backend-ops` **640/640 PASS**.
+
+## Building & Running the Bespoke HIP Engine (`engine/`)
+
+```bash
+cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release
+cmake --build engine/build -j "$(nproc)"
+
+# Unit tests & end-to-end T=1 vs MTP parity check
+./engine/build/test_gguf_vram
+./engine/build/test_kernels
+./engine/build/test_attn_gdn
+./engine/build/test_parity
+
+# 64K Q4_0 MTP-2 benchmark (152.7 t/s code, 142.0 t/s prose, 1.77 GiB VRAM free)
+./engine/build/qwen4_hip_bench --ctx 65536 --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
+
+# 256K Q4_0 MTP-2 (empty ctx: 144.5 / 136.4 t/s; full 250K populated KV: 116.7 t/s!)
+./engine/build/qwen4_hip_bench --ctx 262144 --synth-ctx 0      --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
+./engine/build/qwen4_hip_bench --ctx 262144 --synth-ctx 250000 --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
+```
 
 ## Patch Series (Base: `llama.cpp` `e339c7d3`)
 
@@ -60,7 +81,8 @@ cmake --build build-vulkan --target llama-server test-backend-ops -j "$(nproc)"
 ```
 
 ## Reports & Benchmarks
-- [Complete Engineering Journey (Crash Forensics → Phase 0–3 → Bespoke HIP Plan)](docs/journey.md)
+- [Complete Engineering Journey (Crash Forensics → Phases 0–3 → Phase 4 Bespoke HIP Engine)](docs/journey.md)
+- [Phase 4 Bespoke C++20/HIP RDNA3 Engine Report](results/phase4-hip-engine-report.md)
 - [Phase 0 Baseline & Profiling Report](results/phase0-report.md)
 - [Phase 1 & 2 Optimization Report](results/phase1-2-report.md)
 - [Phase 3 MTP & MoE Cache/Fit Report](results/phase3-report.md)
