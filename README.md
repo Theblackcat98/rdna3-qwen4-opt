@@ -54,9 +54,10 @@ cmake --build engine/build -j "$(nproc)"
 ```
 
 ### `qwen4_hip_server` Features
-- **OpenAI API**: `GET /health`, `GET /v1/models`, `GET /metrics`, `POST /v1/chat/completions` (SSE `stream: true` & sync), `POST /v1/completions`, `POST /tokenize`, `POST /detokenize`.
+- **OpenAI API**: `GET /health`, `GET /v1/models`, `GET /props`, `GET /metrics`, `POST /v1/chat/completions` (SSE `stream: true` & sync), `POST /v1/completions`, `POST /tokenize`, `POST /detokenize`.
+- **Native Qwen4 Tool Calling**: Matches Qwen4's GGUF `chat_template` (`# Tools` XML block, `tool_choice`, `tool_call_id` reordering, `<tool_call><function=...><parameter=...>` XML + JSON fallback parser with JSON-schema type coercion for int/number/bool/array/object) emitting standard OpenAI `tool_calls` in both sync and SSE streaming (`finish_reason: "tool_calls"`).
 - **Zero-dependency GGUF BPE Tokenizer**: 100% token-for-token parity with `llama-tokenize` (`qwen4` pre-tokenizer, `ignore_merges=true`, anti-injection control-token isolation, streaming UTF-8 multi-byte buffer).
-- **Lossless Greedy & Stochastic MTP Sampling**: GPU `launch_logit_candidates_f32` fast filter (`~18 µs`) + exact Leviathan speculative rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`, `seed`).
+- **Lossless Greedy & Stochastic MTP Sampling**: GPU `launch_logit_candidates_f32` fast filter (`~18 µs`) + exact Leviathan speculative rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`, `seed`), unlimited default output up to `max_ctx`.
 - **Qwen4 Thinking Mode**: Splits `<think>...</think>` into `reasoning_content` + `content` (toggleable via `--reasoning on|off`, `reasoning_effort`, or `chat_template_kwargs.enable_thinking`), plus multi-turn prefix KV reuse and live `VramGuard`.
 
 ## Patch Series (Base: `llama.cpp` `e339c7d3`)

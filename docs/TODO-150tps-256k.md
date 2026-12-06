@@ -44,7 +44,7 @@
 
 ## Wave 2 — Server Quality-of-Life Enhancements (`qwen4_hip_server`)
 
-- [ ] **Tool-calling parser**: Parse Qwen4 `<tool_call>...</tool_call>` blocks into OpenAI `message.tool_calls` JSON (currently handled by `--vulkan` `llama-server`).
+- [x] **Native Qwen4 Tool Calling**: Exact GGUF `<tools>` / `<tool_call><function=...><parameter=...>` formatting, tool-result `tool_call_id` reordering, XML/JSON parser with schema type coercion (int/number/bool/array/object), and OpenAI `tool_calls` in both sync & SSE streaming (`finish_reason: "tool_calls"`).
 - [ ] **Multi-turn GDN/PLE prefix checkpoints**: Periodically snapshot recurrent states at turn boundaries into host RAM (`~125 MiB/checkpoint`) so switching or branching conversations never triggers full re-prefill.
 - [ ] **Chunked prefill (`T=8..32` GEMM kernels)**: Upgrade prompt prefill from `T=4` GEMV (`~130 t/s`) to WMMA/tiled GEMM (`1,000+ t/s` prefill for huge 100K–250K prompts!).
 
