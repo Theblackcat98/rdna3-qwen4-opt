@@ -327,6 +327,9 @@ int main(int argc, char ** argv) {
     ServerMetrics metrics;
 
     httplib::Server svr;
+    svr.set_read_timeout(600, 0);
+    svr.set_write_timeout(600, 0);
+    svr.set_idle_interval(0, 100000);
     g_server = &svr;
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
@@ -371,6 +374,27 @@ int main(int argc, char ** argv) {
     };
     svr.Get("/v1/models", handle_models);
     svr.Get("/models", handle_models);
+
+    svr.Get("/props", [&](const httplib::Request &, httplib::Response & res) {
+        set_cors(res);
+        json j = {
+            {"model_alias", alias},
+            {"total_slots", 1},
+            {"default_generation_settings", {
+                {"n_ctx", opts.max_ctx},
+                {"n_predict", -1},
+                {"params", {
+                    {"temperature", default_sp.temp},
+                    {"top_p", default_sp.top_p},
+                    {"top_k", default_sp.top_k},
+                    {"min_p", default_sp.min_p},
+                    {"presence_penalty", default_sp.presence_penalty},
+                    {"repeat_penalty", default_sp.repeat_penalty}
+                }}
+            }}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
 
     svr.Get("/metrics", [&](const httplib::Request &, httplib::Response & res) {
         set_cors(res);
@@ -438,15 +462,16 @@ int main(int argc, char ** argv) {
         if (body.contains("repeat_penalty") && body["repeat_penalty"].is_number()) sp.repeat_penalty = body["repeat_penalty"].get<float>();
         if (body.contains("seed") && body["seed"].is_number_integer()) sp.seed = (uint64_t)body["seed"].get<int64_t>();
 
-        max_tokens = 2048;
-        if (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number_integer()) {
-            max_tokens = body["max_completion_tokens"].get<int>();
-        } else if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
-            max_tokens = body["max_tokens"].get<int>();
-        } else if (body.contains("n_predict") && body["n_predict"].is_number_integer()) {
-            max_tokens = body["n_predict"].get<int>();
+        // Default: unlimited up to remaining context window (matches llama-server n_predict=-1)
+        max_tokens = opts.max_ctx;
+        if (body.contains("max_completion_tokens") && body["max_completion_tokens"].is_number()) {
+            max_tokens = (int)body["max_completion_tokens"].get<int64_t>();
+        } else if (body.contains("max_tokens") && body["max_tokens"].is_number()) {
+            max_tokens = (int)body["max_tokens"].get<int64_t>();
+        } else if (body.contains("n_predict") && body["n_predict"].is_number()) {
+            max_tokens = (int)body["n_predict"].get<int64_t>();
         }
-        if (max_tokens <= 0) max_tokens = 4096;
+        if (max_tokens <= 0) max_tokens = opts.max_ctx;
 
         stop_strs.clear();
         if (body.contains("stop")) {
