@@ -256,9 +256,11 @@ int main() {
             test_pos, 1, 512, rope_base, eps, stream);
         HIP_CHECK(hipStreamSynchronize(stream));
 
+        std::vector<uint16_t> h_scores_fp16(n_pool);
         std::vector<float> h_scores(n_pool);
         std::vector<int32_t> h_sel(512);
-        HIP_CHECK(hipMemcpy(h_scores.data(), d_scores.ptr, n_pool * 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_scores_fp16.data(), d_scores.ptr, n_pool * 2, hipMemcpyDeviceToHost));
+        for (int i = 0; i < n_pool; ++i) h_scores[i] = fp16_to_f32_cpu(h_scores_fp16[i]);
         HIP_CHECK(hipMemcpy(h_sel.data(), d_sel.ptr, 512 * 4, hipMemcpyDeviceToHost));
 
         std::vector<float> sorted_sc = h_scores;

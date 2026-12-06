@@ -36,6 +36,7 @@ int main(int argc, char ** argv) {
         else if (a == "--draft-vocab" && i + 1 < argc) opts.draft_vocab_size = std::atoi(argv[++i]);
         else if (a == "--graph" && i + 1 < argc) use_graph = (std::atoi(argv[++i]) != 0);
         else if (a == "--profile" && i + 1 < argc) do_profile = (std::atoi(argv[++i]) != 0);
+        else if (a == "--vram-margin" && i + 1 < argc) opts.vram_margin_mib = (size_t)std::atoi(argv[++i]);
         else if (a == "--workload" && i + 1 < argc) workload = argv[++i];
     }
 
@@ -50,6 +51,10 @@ int main(int argc, char ** argv) {
     };
     const std::vector<int32_t> prompt_prose = {
         623, 6278, 6165, 17120, 11, 4779, 32288, 369, 3428, 279, 5839, 84810, 364, 3349, 3992, 1558, 42903, 13
+    };
+    const std::vector<int32_t> prompt_chatml = {
+        248045, 846, 198, 7734, 264, 4101, 12654, 7873, 314, 10562, 17885, 10620, 8, 440, 913,
+        29642, 321, 4479, 889, 13, 248046, 198, 248045, 74455, 198, 248068, 198, 248069, 198
     };
 
     auto run_one = [&](const char * label, const std::vector<int32_t> & prompt) {
@@ -129,8 +134,9 @@ int main(int argc, char ** argv) {
         }
     };
 
-    if (workload == "code" || workload == "both")  run_one("CODE (Python merge_sort)", prompt_code);
-    if (workload == "prose" || workload == "both") run_one("PROSE (Technical essay)",   prompt_prose);
+    if (workload == "code"   || workload == "both" || workload == "all") run_one("CODE (Python merge_sort)",  prompt_code);
+    if (workload == "prose"  || workload == "both" || workload == "all") run_one("PROSE (Technical essay)",    prompt_prose);
+    if (workload == "chatml" || workload == "all")                       run_one("CHATML (Assistant Python)", prompt_chatml);
 
     const auto vs = qwen4::VramGuard::query(0);
     std::printf("\nFinal sysfs VRAM: %zu / %zu MiB (free: %zu MiB)\n",

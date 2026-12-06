@@ -226,6 +226,10 @@ private:
         bool has_inject, int T);
     void run_layer(int il, int pos0, int T, bool is_mtp_layer = false,
                    const int32_t * d_pos0 = nullptr, bool save_snaps = false);
+    void run_layer_pre_router(int il, int pos0, int T, const int32_t * d_pos0, bool save_snaps);
+    void run_layer_shexp(int il, int T);
+    void run_layer_post_moe(int il, int T);
+    void run_cached_moe_dma(int il, int T);
     void run_cached_moe(int il, int T, bool router_already_copied = false);
     int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
                                bool compute_logits = true);
@@ -266,6 +270,11 @@ private:
     // Captured hipGraphs for all resident trunk layers blk.0..n_res-1 (indexed by T=1..4)
     hipGraphExec_t        resident_graphs_[5] = {};
     bool                  resident_graph_ready_[5] = {};
+    // Captured hipGraphs for cached trunk layers blk.n_res..39 (pre-router, shexp, post-MoE)
+    hipGraphExec_t        cached_pre_graphs_[40][5]   = {};
+    hipGraphExec_t        cached_shexp_graphs_[40][5] = {};
+    hipGraphExec_t        cached_post_graphs_[40][5]  = {};
+    bool                  cached_graph_ready_[40][5]  = {};
     // Captured hipGraphs for blk.40 MTP draft steps (0: A->B, 1: B->A)
     hipGraphExec_t        mtp_graphs_[2] = {};
     bool                  mtp_graph_ready_[2] = {};

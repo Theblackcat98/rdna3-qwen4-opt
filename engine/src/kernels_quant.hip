@@ -212,8 +212,8 @@ void kernel_gemv_q8_0(
         for (int t = 0; t < T_COLS; ++t) {
             const BlockQ8_1 & xb = X[(size_t)t * nb + b];
             const float dx = fp16_to_f32(xb.d);
-            const int x_0 = load_i32_unaligned(xb.qs + q_off);
-            const int x_1 = load_i32_unaligned(xb.qs + q_off + 4);
+            const int x_0 = load_i32_aligned(xb.qs + q_off);
+            const int x_1 = load_i32_aligned(xb.qs + q_off + 4);
 
             const int p0 = sdot4(a0_1, x_1, sdot4(a0_0, x_0, 0));
             acc0[t] += (d0 * dx) * (float)p0;
@@ -236,8 +236,63 @@ void kernel_gemv_q8_0(
 }
 
 // ============================================================================
-// 2. Q8_0 Fused Gate + Up + SwiGLU (shared experts: M=512, K=2048)
+// 2. Q8_0 Fused Gate + Up + SwiGLU -> BlockQ8_1 (shared experts: M=512, K=2048)
 // ============================================================================
+__global__ __launch_bounds__(256)
+void kernel_gemv_q8_0_swiglu_q8(
+    const BlockQ8_0 * __restrict__ W_gate,
+    const BlockQ8_0 * __restrict__ W_up,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y_f32,
+    BlockQ8_1 * __restrict__ Y_q8,
+    int M, int K)
+{
+    __shared__ float s_out[32];
+    const int nb      = K >> 5;
+    const int nb_out  = M >> 5;
+    const int out_blk = blockIdx.x;
+    const int tok     = blockIdx.y;
+    const int wave_id = threadIdx.x >> 5; // 0..7
+    const int lane    = threadIdx.x & 31;
+    const int b_off   = lane >> 2;
+    const int q_off   = (lane & 3) * 8;
+    const BlockQ8_1 * xt = X + (size_t)tok * nb;
+
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        const int r_loc = r_it * 8 + wave_id;
+        const int row   = out_blk * 32 + r_loc;
+        const BlockQ8_0 * wg = W_gate + (size_t)row * nb;
+        const BlockQ8_0 * wu = W_up   + (size_t)row * nb;
+        float ag = 0.0f, au = 0.0f;
+        for (int b = b_off; b < nb; b += 8) {
+            const float dg = fp16_to_f32(wg[b].d);
+            const int g0 = load_i32_unaligned(wg[b].qs + q_off);
+            const int g1 = load_i32_unaligned(wg[b].qs + q_off + 4);
+            const float du = fp16_to_f32(wu[b].d);
+            const int u0 = load_i32_unaligned(wu[b].qs + q_off);
+            const int u1 = load_i32_unaligned(wu[b].qs + q_off + 4);
+
+            const BlockQ8_1 & xb = xt[b];
+            const float dx = fp16_to_f32(xb.d);
+            const int x0 = load_i32_aligned(xb.qs + q_off);
+            const int x1 = load_i32_aligned(xb.qs + q_off + 4);
+            ag += (dg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+            au += (du * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+        }
+        const float sg = warp_sum32(ag);
+        const float su = warp_sum32(au);
+        if (lane == 0) s_out[r_loc] = silu_f32(sg) * su;
+    }
+    __syncthreads();
+
+    if (wave_id == 0) {
+        const float v = s_out[lane];
+        if (Y_f32) Y_f32[(size_t)tok * M + out_blk * 32 + lane] = v;
+        wave32_store_q8_1(v, Y_q8 + (size_t)tok * nb_out + out_blk, lane);
+    }
+}
+
 template <int T_COLS>
 __global__ __launch_bounds__(128)
 void kernel_gemv_q8_0_swiglu(
@@ -248,10 +303,7 @@ void kernel_gemv_q8_0_swiglu(
     BlockQ8_1 * __restrict__ Y_q8,
     int M, int K)
 {
-    // If Y_q8 is requested, organize 1 block of 4 waves = 128 threads -> 32 output rows per block
-    // Actually simpler & fast: 1 wave per row, 4 waves/WG -> 4 rows/WG; if Y_q8 != nullptr, store to F32
-    // or use 1 WG = 32 rows (1 wave per 32 rows? No, 32 rows = 32 waves is too large).
-    // Instead: 1 wave computes 1 row (or 2 rows) -> writes Y_f32; for Y_q8, 32 lanes cooperate across 1 Q8_1 block!
+    (void)Y_q8;
     const int nb = K >> 5;
     const int wave_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
@@ -279,8 +331,8 @@ void kernel_gemv_q8_0_swiglu(
         for (int t = 0; t < T_COLS; ++t) {
             const BlockQ8_1 & xb = X[(size_t)t * nb + b];
             const float dx = fp16_to_f32(xb.d);
-            const int x0 = load_i32_unaligned(xb.qs + q_off);
-            const int x1 = load_i32_unaligned(xb.qs + q_off + 4);
+            const int x0 = load_i32_aligned(xb.qs + q_off);
+            const int x1 = load_i32_aligned(xb.qs + q_off + 4);
             ag[t] += (dg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
             au[t] += (du * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
         }
@@ -299,30 +351,33 @@ void kernel_gemv_q8_0_swiglu(
 // ============================================================================
 // 3. Q5_K x Q8_1 Dense GEMV (attn_qkv_gate M=12288 K=2048, blk.40 weights)
 //    Wave32: 1 superblock (256 elems) per wave step!
-//    pair = lane >> 3 (0..3 -> 64-elem chunk), q = lane & 7 (0..7 -> 4 low + 4 high elems)
 // ============================================================================
-// Fast aligned 32-bit scale+min unpack for Q4_K / Q5_K (scales[12] is at 4-byte aligned offset 4!)
+// Branchless aligned 32-bit scale+min unpack for Q4_K / Q5_K (zero warp divergence!)
 __device__ __forceinline__ void unpack_k4_scales_pair(
     const uint8_t * scales, int pair, uint32_t & sc0, uint32_t & m0, uint32_t & sc1, uint32_t & m1)
 {
     const uint32_t s0 = load_u32_aligned(scales + 0);
     const uint32_t s1 = load_u32_aligned(scales + 4);
     const uint32_t s2 = load_u32_aligned(scales + 8);
-    if (pair < 2) {
-        const uint32_t sh = pair * 16;
-        sc0 = (s0 >> sh) & 63u;
-        sc1 = (s0 >> (sh + 8)) & 63u;
-        m0  = (s1 >> sh) & 63u;
-        m1  = (s1 >> (sh + 8)) & 63u;
-    } else {
-        const uint32_t sh = (pair - 2) * 16;
-        const uint32_t t2_0 = (s2 >> sh) & 0xFFu;
-        const uint32_t t2_1 = (s2 >> (sh + 8)) & 0xFFu;
-        sc0 = (t2_0 & 0xFu) | (((s0 >> (sh + 6)) & 3u) << 4);
-        m0  = (t2_0 >> 4)   | (((s1 >> (sh + 6)) & 3u) << 4);
-        sc1 = (t2_1 & 0xFu) | (((s0 >> (sh + 14)) & 3u) << 4);
-        m1  = (t2_1 >> 4)   | (((s1 >> (sh + 14)) & 3u) << 4);
-    }
+    const uint32_t sh = (pair & 1) * 16;
+
+    const uint32_t lo_sc0 = (s0 >> sh) & 63u;
+    const uint32_t lo_sc1 = (s0 >> (sh + 8)) & 63u;
+    const uint32_t lo_m0  = (s1 >> sh) & 63u;
+    const uint32_t lo_m1  = (s1 >> (sh + 8)) & 63u;
+
+    const uint32_t t2_0   = (s2 >> sh) & 0xFFu;
+    const uint32_t t2_1   = (s2 >> (sh + 8)) & 0xFFu;
+    const uint32_t hi_sc0 = (t2_0 & 0xFu) | (((s0 >> (sh + 6)) & 3u) << 4);
+    const uint32_t hi_m0  = (t2_0 >> 4)   | (((s1 >> (sh + 6)) & 3u) << 4);
+    const uint32_t hi_sc1 = (t2_1 & 0xFu) | (((s0 >> (sh + 14)) & 3u) << 4);
+    const uint32_t hi_m1  = (t2_1 >> 4)   | (((s1 >> (sh + 14)) & 3u) << 4);
+
+    const bool hi = (pair >= 2);
+    sc0 = hi ? hi_sc0 : lo_sc0;
+    sc1 = hi ? hi_sc1 : lo_sc1;
+    m0  = hi ? hi_m0  : lo_m0;
+    m1  = hi ? hi_m1  : lo_m1;
 }
 
 __device__ __forceinline__ void unpack_q5_k_lane(
@@ -346,6 +401,106 @@ __device__ __forceinline__ void unpack_q5_k_lane(
 
     w0 = (int)((ql4 & 0x0F0F0F0Fu) | (((qh4 >> sh0) & 0x01010101u) << 4));
     w1 = (int)(((ql4 >> 4) & 0x0F0F0F0Fu) | (((qh4 >> sh1) & 0x01010101u) << 4));
+}
+
+// Ultra-fast 16-lanes/superblock (2 superblocks/step, uint2 64-bit loads, chained 2x sdot4!) Q5_K GEMV
+// for K == 2048 (attn_qkv_gate across all 30 GDN layers!). Cuts scale unpacks & FP32 FMAs in HALF!
+template <int T_COLS>
+__global__ __launch_bounds__(256)
+void kernel_gemv_q5_k_k2048_lds(
+    const BlockQ5_K * __restrict__ W,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y,
+    int M, float scale_const)
+{
+    // 16 int2s per (odd, t, b): indexed by (pair * 4 + q4) -> 100% bank-conflict-free ds_load_b64!
+    __shared__ int2   s_xq[2][T_COLS][8][16];
+    __shared__ float2 s_xds[2][T_COLS][8][4];
+
+    const int tid     = threadIdx.x; // 0..255
+    const int blk_idx = tid >> 2;    // 0..63
+    const int q4_ld   = tid & 3;     // 0..3 -> 8 bytes (int2)
+    const int b_ld    = blk_idx >> 3;
+    const int pair_ld = (blk_idx >> 1) & 3;
+    const int odd_ld  = blk_idx & 1;
+
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        const BlockQ8_1 & xb = X[(size_t)t * 64 + blk_idx];
+        int2 x2;
+        x2.x = load_i32_aligned(xb.qs + q4_ld * 8 + 0);
+        x2.y = load_i32_aligned(xb.qs + q4_ld * 8 + 4);
+        s_xq[odd_ld][t][b_ld][pair_ld * 4 + q4_ld] = x2;
+        if (q4_ld == 0) {
+            const uint32_t xds = load_u32_aligned(&xb.d);
+            s_xds[odd_ld][t][b_ld][pair_ld] = make_float2(
+                fp16_to_f32((uint16_t)(xds & 0xFFFFu)),
+                fp16_to_f32((uint16_t)(xds >> 16)));
+        }
+    }
+    __syncthreads();
+
+    const int wave_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = blockIdx.x * 8 + wave_id;
+    if (row >= M) return;
+
+    const int b_half = lane >> 4;          // 0 or 1 (2 superblocks in parallel per wave!)
+    const int pair   = (lane >> 2) & 3;    // 0..3
+    const int q4     = lane & 3;           // 0..3 -> 8 elems
+    const int pq_idx = pair * 4 + q4;
+    const uint32_t sh0 = pair * 2;
+    const uint32_t sh1 = sh0 + 1;
+    const float q0_mask = (q4 == 0) ? 1.0f : 0.0f;
+
+    const BlockQ5_K * w0 = W + (size_t)row * 8;
+
+    float acc[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) acc[t] = 0.0f;
+
+    #pragma unroll 1
+    for (int b = 0; b < 8; b += 2) {
+        const int bi = b + b_half;
+        const BlockQ5_K & blk = w0[bi];
+
+        const uint32_t dd = load_u32_aligned(&blk.d);
+        const float d     = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
+        const float dmin  = fp16_to_f32((uint16_t)(dd >> 16));
+        uint32_t sc0, m0, sc1, m1;
+        unpack_k4_scales_pair(blk.scales, pair, sc0, m0, sc1, m1);
+        const float ds0 = d * (float)sc0;
+        const float ds1 = d * (float)sc1;
+        const float dm0 = (dmin * (float)m0) * q0_mask;
+        const float dm1 = (dmin * (float)m1) * q0_mask;
+
+        const uint2 ql = *reinterpret_cast<const uint2 *>(blk.qs + pair * 32 + q4 * 8);
+        const uint2 qh = *reinterpret_cast<const uint2 *>(blk.qh + q4 * 8);
+
+        const int a0_lo = (int)((ql.x & 0x0F0F0F0Fu) | (((qh.x >> sh0) & 0x01010101u) << 4));
+        const int a0_hi = (int)((ql.y & 0x0F0F0F0Fu) | (((qh.y >> sh0) & 0x01010101u) << 4));
+        const int a1_lo = (int)(((ql.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> sh1) & 0x01010101u) << 4));
+        const int a1_hi = (int)(((ql.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> sh1) & 0x01010101u) << 4));
+
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            const int2   xv0  = s_xq[0][t][bi][pq_idx];
+            const int2   xv1  = s_xq[1][t][bi][pq_idx];
+            const float2 xds0 = s_xds[0][t][bi][pair];
+            const float2 xds1 = s_xds[1][t][bi][pair];
+            const int p0 = sdot4(a0_hi, xv0.y, sdot4(a0_lo, xv0.x, 0));
+            const int p1 = sdot4(a1_hi, xv1.y, sdot4(a1_lo, xv1.x, 0));
+            acc[t] += (ds0 * xds0.x) * (float)p0
+                    + (ds1 * xds1.x) * (float)p1
+                    - (dm0 * xds0.y + dm1 * xds1.y);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        const float s0 = warp_sum32(acc[t]) * scale_const;
+        if (lane == 0) Y[(size_t)t * M + row] = s0;
+    }
 }
 
 __device__ __forceinline__ float dot_q5_k_block_lane(
@@ -1176,6 +1331,49 @@ void kernel_moe_q4_k_down_reduce_dedup(
     }
 }
 
+// Ultra-fast 16-lanes/superblock Q4_K dot for K == 512 (2 superblocks in parallel, ZERO loop, 2x chained sdot4!)
+__device__ __forceinline__ float dot_q4_k_512_lane(
+    const BlockQ4_K * wr, const BlockQ8_1 * xt, int lane)
+{
+    const int b_half = lane >> 4;          // 0 or 1
+    const int pair   = (lane >> 2) & 3;    // 0..3
+    const int q4     = lane & 3;           // 0..3 -> 8 bytes (uint2)
+    const int sb0    = b_half * 8 + pair * 2;
+    const int sb1    = sb0 + 1;
+
+    const BlockQ4_K & blk = wr[b_half];
+    const uint32_t dd = load_u32_aligned(&blk.d);
+    const float d     = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
+    const float dmin  = fp16_to_f32((uint16_t)(dd >> 16));
+    uint32_t sc0, m0, sc1, m1;
+    unpack_k4_scales_pair(blk.scales, pair, sc0, m0, sc1, m1);
+
+    const uint2 ql = *reinterpret_cast<const uint2 *>(blk.qs + pair * 32 + q4 * 8);
+    const int w0_lo = (int)(ql.x & 0x0F0F0F0Fu);
+    const int w0_hi = (int)(ql.y & 0x0F0F0F0Fu);
+    const int w1_lo = (int)((ql.x >> 4) & 0x0F0F0F0Fu);
+    const int w1_hi = (int)((ql.y >> 4) & 0x0F0F0F0Fu);
+
+    const BlockQ8_1 & x0 = xt[sb0];
+    const BlockQ8_1 & x1 = xt[sb1];
+    const uint32_t xds0 = load_u32_aligned(&x0.d);
+    const uint32_t xds1 = load_u32_aligned(&x1.d);
+    const int xv0_lo = load_i32_aligned(x0.qs + q4 * 8 + 0);
+    const int xv0_hi = load_i32_aligned(x0.qs + q4 * 8 + 4);
+    const int xv1_lo = load_i32_aligned(x1.qs + q4 * 8 + 0);
+    const int xv1_hi = load_i32_aligned(x1.qs + q4 * 8 + 4);
+
+    const int p0 = sdot4(w0_hi, xv0_hi, sdot4(w0_lo, xv0_lo, 0));
+    const int p1 = sdot4(w1_hi, xv1_hi, sdot4(w1_lo, xv1_lo, 0));
+    float sum = (d * (float)sc0 * fp16_to_f32((uint16_t)(xds0 & 0xFFFFu))) * (float)p0
+              + (d * (float)sc1 * fp16_to_f32((uint16_t)(xds1 & 0xFFFFu))) * (float)p1;
+    if (q4 == 0) {
+        sum -= dmin * ((float)m0 * fp16_to_f32((uint16_t)(xds0 >> 16))
+                     + (float)m1 * fp16_to_f32((uint16_t)(xds1 >> 16)));
+    }
+    return sum;
+}
+
 __global__ __launch_bounds__(128)
 void kernel_moe_q4_k_down_reduce(
     const BlockQ4_K * __restrict__ W_down,
@@ -1205,11 +1403,15 @@ void kernel_moe_q4_k_down_reduce(
         const BlockQ4_K * wr = W_down + (size_t)exp_id * exp_stride + (size_t)row * nb_k;
         const BlockQ8_1 * xt = act_q8 + (size_t)slot * nb_q8;
 
-        float acc = 0.0f;
-        for (int b = 0; b < nb_k; ++b) {
-            acc += dot_q4_k_block_lane(wr[b], xt + b * 8, lane);
+        if (nb_k == 2) {
+            total += ew * dot_q4_k_512_lane(wr, xt, lane);
+        } else {
+            float acc = 0.0f;
+            for (int b = 0; b < nb_k; ++b) {
+                acc += dot_q4_k_block_lane(wr[b], xt + b * 8, lane);
+            }
+            total += ew * acc;
         }
-        total += ew * acc;
     }
 
     const float s = warp_sum32(total);
@@ -1567,11 +1769,15 @@ void kernel_moe_q4_k_down_reduce_ptrs(
         const BlockQ4_K * wr = w_exp + (size_t)row * nb_k;
         const BlockQ8_1 * xt = act_q8 + (size_t)slot * nb_q8;
 
-        float acc = 0.0f;
-        for (int b = 0; b < nb_k; ++b) {
-            acc += dot_q4_k_block_lane(wr[b], xt + b * 8, lane);
+        if (nb_k == 2) {
+            total += ew * dot_q4_k_512_lane(wr, xt, lane);
+        } else {
+            float acc = 0.0f;
+            for (int b = 0; b < nb_k; ++b) {
+                acc += dot_q4_k_block_lane(wr[b], xt + b * 8, lane);
+            }
+            total += ew * acc;
         }
-        total += ew * acc;
     }
 
     const float s = warp_sum32(total);
@@ -1622,6 +1828,17 @@ void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
 
 void launch_gemv_q5_k(const BlockQ5_K * W, const BlockQ8_1 * x, float * y,
                       int M, int K, int T, float scale_const, hipStream_t stream) {
+    if (K == 2048 && M >= 256) {
+        dim3 grid((M + 7) / 8), block(256);
+        switch (T) {
+            case 1: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<1>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 2: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<2>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 3: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<3>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 4: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<4>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            default: throw std::runtime_error("launch_gemv_q5_k: T must be 1..4");
+        }
+        return;
+    }
     dim3 block(128);
     switch (T) {
         case 1: hipLaunchKernelGGL(kernel_gemv_q5_k_r1<1>, dim3((M + 3) / 4), block, 0, stream, W, x, y, M, K, scale_const); break;
@@ -1668,6 +1885,12 @@ void launch_gemv_q6_k_shortk256(const BlockQ6_K * W, const float * x, float * y,
 
 void launch_gemv_q8_0_swiglu(const BlockQ8_0 * W_gate, const BlockQ8_0 * W_up, const BlockQ8_1 * x,
                              float * y_f32, BlockQ8_1 * y_q8, int M, int K, int T, hipStream_t stream) {
+    if (y_q8 != nullptr && (M % 32) == 0) {
+        dim3 grid(M / 32, T), block(256);
+        hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8, grid, block, 0, stream,
+                           W_gate, W_up, x, y_f32, y_q8, M, K);
+        return;
+    }
     dim3 grid((M + 3) / 4), block(128);
     switch (T) {
         case 1: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu<1>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
