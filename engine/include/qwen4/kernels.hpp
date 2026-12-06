@@ -167,72 +167,63 @@ enum class KvQuantType : int {
 };
 
 // GDN Step 1: Causal 4-tap depthwise Conv1D + SiLU + L2-norm(Q, K)
-//   qkvz:       [T, 12288] (first 8192 = Q[2048]|K[2048]|V[4096], last 4096 = Z)
-//   conv_state: [3, 8192] (updated in-place for T tokens!)
-//   conv_w:     [4, 8192] (F32, oldest-to-newest: [0..2]=state, [3]=current)
-//   qkv_out:    [T, 8192] (convolved + SiLU + L2-normed Q & K!)
+//   Optional conv_snaps: [3, 3, 8192] F32 (if non-null & T > 1, saves state after each token t=0..T-2!)
 void launch_gdn_conv1d_silu_l2(
     const float * qkvz, float * conv_state, const float * conv_w,
-    float * qkv_out, int T, float eps, hipStream_t stream);
+    float * qkv_out, int T, float eps, hipStream_t stream,
+    float * conv_snaps = nullptr);
 
 // GDN Step 2: Fused DeltaNet recurrent step + RMSNorm + Sigmoid(Z) gate -> BlockQ8_1[T, 128]
-//   qkv_conv:   [T, 8192] (Q[16,128], K[16,128], V[32,128])
-//   qkvz:       [T, 12288] (Z at offset +8192 per token)
-//   ba:         [T, 64] (beta[0..31], alpha[32..63])
-//   ssm_dt:     [32] F32 bias, ssm_a: [32] F32 (-exp(A_log)), ssm_norm: [128] F32
-//   ssm_state:  [32, 128, 128] F32 (updated in-place!)
-//   out_q8:     [T, 128] BlockQ8_1 (4096 floats quantized directly for ssm_out!)
+//   Optional ssm_snaps: [3, 32, 128, 128] F32 (if non-null & T > 1, saves S after each token t=0..T-2!)
 void launch_gdn_delta_step_norm_gate(
     const float * qkv_conv, const float * qkvz, const float * ba,
     const float * ssm_dt, const float * ssm_a, const float * ssm_norm,
     float * ssm_state, BlockQ8_1 * out_q8,
-    int T, float eps, hipStream_t stream);
+    int T, float eps, hipStream_t stream,
+    float * ssm_snaps = nullptr);
 
 // QSA Step 1: Split Q_full[T, 16*512] -> Q_rot[T, 16, 256] (RMSNorm+IMRoPE) & gate[T, 4096];
 //             RMSNorm+IMRoPE on K[T, 2, 256]; quantize K & V into KV cache at pos[t] = pos0 + t!
+//             If d_pos0 != nullptr, reads pos0 from GPU memory (100% hipGraph-capturable!).
 void launch_qsa_qkv_prep_store(
     const float * q_full, const float * k_in, const float * v_in,
     const float * q_norm_w, const float * k_norm_w,
     float * q_rot_out, float * gate_out,
     void * k_cache, void * v_cache, KvQuantType kv_type,
-    int pos0, int T, int max_ctx, float rope_base, float eps, hipStream_t stream);
+    int pos0, int T, int max_ctx, float rope_base, float eps, hipStream_t stream,
+    const int32_t * d_pos0 = nullptr);
 
 // QSA Step 2: Lightning Indexer (block-4 k-pool + top-512 block selection)
-//   k_raw_in:      [T, 128] F32 (from BF16 indexer.k_proj)
-//   q_in:          [T, 4, 128] F32 (from BF16 indexer.q_proj)
-//   k_norm_w/q_norm_w: [128] F32
-//   k_raw_ring:    [16, 128] FP16 ring buffer of recent raw keys (saves 640 MiB at 256K!)
-//   k_pooled:      [max_ctx/4, 128] FP16 persistent pooled+normed+rotated keys
-//   scores_buf:    [T, max_ctx/4] F32 scratch
-//   sel_blocks:    [T, 512] int32_t output (selected block indices; n_sel_out per token <= 512)
+//   If d_pos0 != nullptr, reads pos0 from GPU memory & uses static max_ctx grid (hipGraph-capturable!).
 void launch_qsa_indexer_update_and_select(
     const float * k_raw_in, const float * q_in,
     const float * k_norm_w, const float * q_norm_w,
     uint16_t * k_raw_ring, uint16_t * k_pooled,
     float * scores_buf, int32_t * sel_blocks,
-    int pos0, int T, int top_k_blocks, float rope_base, float eps, hipStream_t stream);
+    int pos0, int T, int top_k_blocks, float rope_base, float eps, hipStream_t stream,
+    const int32_t * d_pos0 = nullptr, int max_ctx_for_graph = 0);
 
 // QSA Step 3: TRUE SPARSE BLOCK-GATHER Flash Attention + Sigmoid(gate) -> BlockQ8_1[T, 128]!
-//   Loops ONLY over the <= 512 selected 4-token blocks + incomplete tail (<= 3 tokens) = <= 2051 tokens
-//   even at 256K context! 100% mathematically identical to dense QSA mask, 100x faster at 256K!
 void launch_qsa_sparse_flash_attn_gate_q8(
     const float * q_rot, const float * gate,
     const void * k_cache, const void * v_cache, KvQuantType kv_type,
     const int32_t * sel_blocks,
     BlockQ8_1 * out_q8,
-    int pos0, int T, int max_ctx, int top_k_blocks, hipStream_t stream);
+    int pos0, int T, int max_ctx, int top_k_blocks, hipStream_t stream,
+    const int32_t * d_pos0 = nullptr);
 
 // Layer-1 PLE N-gram Injection (exact match to qwen4exp.cpp lines 1442-1514):
-//   key: [T, 8192] (ple_key @ ple_emb), value: [T, 2048] (ple_value @ ple_emb)
-//   res_hc: [T, 8192] (updated in-place: res_hc += gated + silu(dilated_conv(norm(gated))))
-//   conv_hist: [9, 8192] F32 (updated in-place!)
-//   conv_w_f16: [4, 8192] FP16
+//   Optional conv_snaps: [3, 9, 8192] F32 (if non-null & T > 1, saves conv_hist after t=0..T-2!)
 void launch_ple_inject(
     const float * key, const float * value,
     const float * norm_key_w, const float * norm_query_w, const float * norm_conv_w,
     const uint16_t * conv_w_f16,
     float * conv_hist, float * res_hc,
-    int T, float eps, hipStream_t stream);
+    int T, float eps, hipStream_t stream,
+    float * conv_snaps = nullptr);
+
+// Pre-allocate small internal scratch buffers before any hipGraph capture
+void init_attn_gdn_scratch();
 
 // Fast Argmax on GPU logits [V] -> int32_t token ID (1 WG, ~2 us for V=32K, ~12 us for V=248K!)
 void launch_argmax_f32(

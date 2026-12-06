@@ -112,6 +112,63 @@ __constant__ int8_t c_iq4nl[16] = {
        1,   13,  25,  38,  53,  69,  89, 113
 };
 
+// High-occupancy 1-WG-per-row Q8_0 GEMV for small-M, large-K projections!
+// (hc_attn_down_inject / hc_ffn_down_inject: M=260 K=8192; ssm_beta_alpha: M=64 K=2048; attn_k/v: M=512 K=2048)
+// 8 waves/WG (256 threads) collaborate across K -> 260 WGs saturate all 42 WGPs (~4 us instead of 25 us!)
+template <int T_COLS>
+__global__ __launch_bounds__(256)
+void kernel_gemv_q8_0_smallm(
+    const BlockQ8_0 * __restrict__ W,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y,
+    int M, int K, float scale_const)
+{
+    __shared__ float s_wave[T_COLS][8];
+    const int row = blockIdx.x;
+    if (row >= M) return;
+
+    const int nb      = K >> 5;
+    const int wave_id = threadIdx.x >> 5; // 0..7
+    const int lane    = threadIdx.x & 31;
+    const int b_off   = wave_id * 8 + (lane >> 2); // 64 blocks per WG step across 8 waves!
+    const int q_off   = (lane & 3) * 8;
+
+    const BlockQ8_0 * wr = W + (size_t)row * nb;
+    float acc[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) acc[t] = 0.0f;
+
+    for (int b = b_off; b < nb; b += 64) {
+        const float d0 = fp16_to_f32(wr[b].d);
+        const int a0 = load_i32_unaligned(wr[b].qs + q_off);
+        const int a1 = load_i32_unaligned(wr[b].qs + q_off + 4);
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            const BlockQ8_1 & xb = X[(size_t)t * nb + b];
+            const float dx = fp16_to_f32(xb.d);
+            const int x0 = load_i32_aligned(xb.qs + q_off);
+            const int x1 = load_i32_aligned(xb.qs + q_off + 4);
+            acc[t] += (d0 * dx) * (float)sdot4(a1, x1, sdot4(a0, x0, 0));
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        const float sw = warp_sum32(acc[t]);
+        if (lane == 0) s_wave[t][wave_id] = sw;
+    }
+    __syncthreads();
+
+    if (wave_id == 0) {
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            float tot = (lane < 8) ? s_wave[t][lane] : 0.0f;
+            tot = warp_sum32(tot) * scale_const;
+            if (lane == 0) Y[(size_t)t * M + row] = tot;
+        }
+    }
+}
+
 // ============================================================================
 // 1. Q8_0 x Q8_1 Dense GEMV (Wave32: 4 lanes/block = 8 blocks/wave-step, R=2 rows/wave)
 // ============================================================================
@@ -309,6 +366,63 @@ __device__ __forceinline__ float dot_q5_k_block_lane(
               + (ds1 * fp16_to_f32((uint16_t)(xds1 & 0xFFFFu))) * (float)sdot4(w1, load_i32_aligned(x1.qs + q * 4), 0);
     if (q == 0) sum -= dm0 * fp16_to_f32((uint16_t)(xds0 >> 16)) + dm1 * fp16_to_f32((uint16_t)(xds1 >> 16));
     return sum;
+}
+
+// R=1 row/wave for T >= 2 halves VGPR pressure on RDNA3 (2x occupancy for Q5_K T=2..4!)
+template <int T_COLS>
+__global__ __launch_bounds__(128)
+void kernel_gemv_q5_k_r1(
+    const BlockQ5_K * __restrict__ W,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y,
+    int M, int K, float scale_const)
+{
+    const int nb_k    = K >> 8;
+    const int nb_q8   = K >> 5;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + wave_id;
+    if (row >= M) return;
+
+    const int pair = lane >> 3;
+    const int q    = lane & 7;
+    const int sb0  = pair * 2;
+    const int sb1  = sb0 + 1;
+
+    const BlockQ5_K * w0 = W + (size_t)row * nb_k;
+    float acc[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) acc[t] = 0.0f;
+
+    #pragma unroll 4
+    for (int b = 0; b < nb_k; ++b) {
+        int a0, a1;
+        float ds0, ds1, dm0, dm1;
+        unpack_q5_k_lane(w0[b], pair, q, a0, a1, ds0, ds1, dm0, dm1);
+
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            const BlockQ8_1 & x0 = X[(size_t)t * nb_q8 + b * 8 + sb0];
+            const BlockQ8_1 & x1 = X[(size_t)t * nb_q8 + b * 8 + sb1];
+            const int xv0 = load_i32_aligned(x0.qs + q * 4);
+            const int xv1 = load_i32_aligned(x1.qs + q * 4);
+            const uint32_t xds0 = load_u32_aligned(&x0.d);
+            const uint32_t xds1 = load_u32_aligned(&x1.d);
+            const float dx0 = fp16_to_f32((uint16_t)(xds0 & 0xFFFFu));
+            const float dx1 = fp16_to_f32((uint16_t)(xds1 & 0xFFFFu));
+            acc[t] += (ds0 * dx0) * (float)sdot4(a0, xv0, 0) + (ds1 * dx1) * (float)sdot4(a1, xv1, 0);
+            if (q == 0) {
+                acc[t] -= dm0 * fp16_to_f32((uint16_t)(xds0 >> 16))
+                        + dm1 * fp16_to_f32((uint16_t)(xds1 >> 16));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        const float s0 = warp_sum32(acc[t]) * scale_const;
+        if (lane == 0) Y[(size_t)t * M + row] = s0;
+    }
 }
 
 template <int T_COLS>
@@ -734,7 +848,7 @@ void kernel_moe_iq4_xs_swiglu_q8(
 //     tokens in registers! On T=4 with ~30-50% expert overlap, saves ~30-45% MoE BW!
 // ============================================================================
 template <int MAX_T>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void kernel_moe_iq4_xs_swiglu_q8_dedup(
     const BlockIQ4_XS * __restrict__ W_gate,
     const BlockIQ4_XS * __restrict__ W_up,
@@ -755,8 +869,6 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
 
     if (threadIdx.x < 16) s_lut[threadIdx.x] = c_iq4nl[threadIdx.x];
 
-    // Thread 0 checks if this slot is the FIRST occurrence of `expert` across all T*n_used slots.
-    // If a lower-index slot already owns `expert`, exit immediately (0 VRAM reads!).
     if (threadIdx.x == 0) {
         int nm = 0;
         if (expert >= 0) {
@@ -789,7 +901,7 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
         return;
     }
     const int n_match = s_n_match;
-    if (n_match == 0) return; // handled by earlier slot!
+    if (n_match == 0) return;
 
     const int nb_k  = K >> 8;
     const int nb_q8 = K >> 5;
@@ -797,15 +909,15 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
     const BlockIQ4_XS * wg_exp = W_gate + (size_t)expert * exp_stride;
     const BlockIQ4_XS * wu_exp = W_up   + (size_t)expert * exp_stride;
 
-    const int wave_id  = threadIdx.x >> 5;
+    const int wave_id  = threadIdx.x >> 5; // 0..7 (8 waves/WG!)
     const int lane     = threadIdx.x & 31;
     const int row_base = out_blk * 32;
     const int sb       = lane >> 2;
     const int q        = (lane & 3) * 4;
 
     #pragma unroll
-    for (int r_it = 0; r_it < 8; ++r_it) {
-        const int r_loc = r_it * 4 + wave_id;
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        const int r_loc = r_it * 8 + wave_id;
         const int row   = row_base + r_loc;
         const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
         const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
@@ -815,7 +927,6 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
         for (int m = 0; m < MAX_T; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
 
         for (int b = 0; b < nb_k; ++b) {
-            // Unpack gate + up weights ONCE, dot against all matching tokens!
             const BlockIQ4_XS & bg = wg[b];
             const uint32_t dshg = load_u32_aligned(&bg.d);
             const uint32_t slg  = load_u32_aligned(bg.scales_l);
@@ -864,9 +975,8 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
     }
     __syncthreads();
 
-    // Quantize each matched slot directly into its output BlockQ8_1 (in parallel across waves!)
-    for (int m = wave_id; m < n_match; m += 4) {
-        wave32_store_q8_1(s_out[m][lane], act_q8_out + (size_t)s_match_slots[m] * nb_out + out_blk, lane);
+    if (wave_id < n_match) {
+        wave32_store_q8_1(s_out[wave_id][lane], act_q8_out + (size_t)s_match_slots[wave_id] * nb_out + out_blk, lane);
     }
 }
 
@@ -970,6 +1080,102 @@ __device__ __forceinline__ float dot_q4_k_block_lane(
     return sum;
 }
 
+// Expert-Deduplicated Q4_K Down + Reduce for T=2..4:
+//   Reads each unique expert's Q4_K row ONCE across all T tokens in the batch (saves ~40% Down VRAM BW)!
+template <int T_COLS>
+__global__ __launch_bounds__(128)
+void kernel_moe_q4_k_down_reduce_dedup(
+    const BlockQ4_K * __restrict__ W_down,
+    const BlockQ8_1 * __restrict__ act_q8,
+    const int32_t * __restrict__ expert_ids,
+    const float * __restrict__ expert_weights,
+    const float * __restrict__ shared_out,
+    float * __restrict__ out,
+    int M, int K, int n_used)
+{
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + wave_id;
+    if (row >= M) return;
+
+    const int total_slots = T_COLS * n_used;
+    const int nb_k  = K >> 8; // 2
+    const int nb_q8 = K >> 5; // 16
+    const size_t exp_stride = (size_t)M * nb_k;
+    const int pair = lane >> 3;
+    const int q    = lane & 7;
+    const int sb0  = pair * 2;
+    const int sb1  = sb0 + 1;
+
+    // Cache unique expert table in LDS once per WG (<= 32 slots -> 256 bytes!)
+    __shared__ int32_t s_ids[32];
+    __shared__ float   s_ews[32];
+    if (threadIdx.x < total_slots) {
+        s_ids[threadIdx.x] = expert_ids[threadIdx.x];
+        s_ews[threadIdx.x] = expert_weights[threadIdx.x];
+    }
+    __syncthreads();
+
+    float total[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) total[t] = 0.0f;
+
+    for (int s = 0; s < total_slots; ++s) {
+        const int exp_id = s_ids[s];
+        if (exp_id < 0) continue;
+        // Skip if already processed by an earlier slot!
+        bool seen = false;
+        for (int p = 0; p < s; ++p) {
+            if (s_ids[p] == exp_id) { seen = true; break; }
+        }
+        if (seen) continue;
+
+        const BlockQ4_K * wr = W_down + (size_t)exp_id * exp_stride + (size_t)row * nb_k;
+
+        for (int b = 0; b < nb_k; ++b) {
+            const BlockQ4_K & blk = wr[b];
+            const uint32_t dd = load_u32_aligned(&blk.d);
+            const float d    = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
+            const float dmin = fp16_to_f32((uint16_t)(dd >> 16));
+            uint32_t sc0, m0, sc1, m1;
+            unpack_k4_scales_pair(blk.scales, pair, sc0, m0, sc1, m1);
+            const float ds0 = d * (float)sc0, ds1 = d * (float)sc1;
+            const float dm0 = dmin * (float)m0, dm1 = dmin * (float)m1;
+            const uint32_t ql4 = load_u32_aligned(blk.qs + pair * 32 + q * 4);
+            const int w0 = (int)(ql4 & 0x0F0F0F0Fu);
+            const int w1 = (int)((ql4 >> 4) & 0x0F0F0F0Fu);
+
+            // Dot this unpacked block against every matching (tok, slot) sharing exp_id!
+            for (int m = s; m < total_slots; ++m) {
+                if (s_ids[m] == exp_id) {
+                    const int tok = m / n_used;
+                    const BlockQ8_1 * xb = act_q8 + (size_t)m * nb_q8 + b * 8;
+                    const BlockQ8_1 & x0 = xb[sb0];
+                    const BlockQ8_1 & x1 = xb[sb1];
+                    const uint32_t xds0 = load_u32_aligned(&x0.d);
+                    const uint32_t xds1 = load_u32_aligned(&x1.d);
+                    float sum = (ds0 * fp16_to_f32((uint16_t)(xds0 & 0xFFFFu))) * (float)sdot4(w0, load_i32_aligned(x0.qs + q * 4), 0)
+                              + (ds1 * fp16_to_f32((uint16_t)(xds1 & 0xFFFFu))) * (float)sdot4(w1, load_i32_aligned(x1.qs + q * 4), 0);
+                    if (q == 0) {
+                        sum -= dm0 * fp16_to_f32((uint16_t)(xds0 >> 16))
+                             + dm1 * fp16_to_f32((uint16_t)(xds1 >> 16));
+                    }
+                    total[tok] += s_ews[m] * sum;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        const float s = warp_sum32(total[t]);
+        if (lane == 0) {
+            const float sh = shared_out ? shared_out[(size_t)t * M + row] : 0.0f;
+            out[(size_t)t * M + row] = s + sh;
+        }
+    }
+}
+
 __global__ __launch_bounds__(128)
 void kernel_moe_q4_k_down_reduce(
     const BlockQ4_K * __restrict__ W_down,
@@ -1053,6 +1259,224 @@ void kernel_moe_q5_k_down_reduce(
     if (lane == 0) {
         const float sh = shared_out ? shared_out[(size_t)tok * M + row] : 0.0f;
         out[(size_t)tok * M + row] = s + sh;
+    }
+}
+
+// Pointer-table Expert-Deduplicated Gate+Up+SwiGLU for cached MoE layers (T=2..4)!
+template <int MAX_T>
+__global__ __launch_bounds__(256)
+void kernel_moe_iq4_xs_swiglu_q8_ptrs_dedup(
+    const BlockIQ4_XS * const * __restrict__ gate_ptrs,
+    const BlockIQ4_XS * const * __restrict__ up_ptrs,
+    const BlockQ8_1 * __restrict__ X,
+    BlockQ8_1 * __restrict__ act_q8_out,
+    int M, int K, int n_used, int T)
+{
+    __shared__ int8_t  s_lut[16];
+    __shared__ float   s_out[MAX_T][32];
+    __shared__ int32_t s_match_slots[MAX_T];
+    __shared__ int32_t s_match_toks[MAX_T];
+    __shared__ int32_t s_n_match;
+
+    const int my_slot = blockIdx.y;
+    const int total_slots = T * n_used;
+    const BlockIQ4_XS * wg_exp = gate_ptrs[my_slot];
+    const BlockIQ4_XS * wu_exp = up_ptrs[my_slot];
+
+    if (threadIdx.x < 16) s_lut[threadIdx.x] = c_iq4nl[threadIdx.x];
+
+    if (threadIdx.x == 0) {
+        int nm = 0;
+        if (wg_exp && wu_exp) {
+            bool is_first = true;
+            for (int s = 0; s < my_slot; ++s) {
+                if (gate_ptrs[s] == wg_exp) { is_first = false; break; }
+            }
+            if (is_first) {
+                for (int s = my_slot; s < total_slots && nm < MAX_T; ++s) {
+                    if (gate_ptrs[s] == wg_exp) {
+                        s_match_slots[nm] = s;
+                        s_match_toks[nm]  = s / n_used;
+                        nm++;
+                    }
+                }
+            }
+        }
+        s_n_match = nm;
+    }
+    __syncthreads();
+
+    const int out_blk = blockIdx.x;
+    const int nb_out  = M >> 5;
+    if (!wg_exp || !wu_exp) {
+        if (threadIdx.x < 32) {
+            BlockQ8_1 * dst = act_q8_out + (size_t)my_slot * nb_out + out_blk;
+            dst->qs[threadIdx.x] = 0;
+            if (threadIdx.x == 0) { dst->d = 0; dst->s = 0; }
+        }
+        return;
+    }
+    const int n_match = s_n_match;
+    if (n_match == 0) return;
+
+    const int nb_k  = K >> 8;
+    const int nb_q8 = K >> 5;
+    const int wave_id  = threadIdx.x >> 5;
+    const int lane     = threadIdx.x & 31;
+    const int row_base = out_blk * 32;
+    const int sb       = lane >> 2;
+    const int q        = (lane & 3) * 4;
+
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        const int r_loc = r_it * 8 + wave_id;
+        const int row   = row_base + r_loc;
+        const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
+        const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
+
+        float ag[MAX_T], au[MAX_T];
+        #pragma unroll
+        for (int m = 0; m < MAX_T; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+
+        for (int b = 0; b < nb_k; ++b) {
+            const BlockIQ4_XS & bg = wg[b];
+            const uint32_t dshg = load_u32_aligned(&bg.d);
+            const uint32_t slg  = load_u32_aligned(bg.scales_l);
+            const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+            const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+            const uint32_t qg = load_u32_aligned(bg.qs + sb * 16 + q);
+            const int g0 = (int)((uint8_t)s_lut[qg & 0xFu]
+                         | ((uint32_t)(uint8_t)s_lut[(qg >> 8)  & 0xFu] << 8)
+                         | ((uint32_t)(uint8_t)s_lut[(qg >> 16) & 0xFu] << 16)
+                         | ((uint32_t)(uint8_t)s_lut[(qg >> 24) & 0xFu] << 24));
+            const int g1 = (int)((uint8_t)s_lut[(qg >> 4)  & 0xFu]
+                         | ((uint32_t)(uint8_t)s_lut[(qg >> 12) & 0xFu] << 8)
+                         | ((uint32_t)(uint8_t)s_lut[(qg >> 20) & 0xFu] << 16)
+                         | ((uint32_t)(uint8_t)s_lut[(qg >> 28) & 0xFu] << 24));
+
+            const BlockIQ4_XS & bu = wu[b];
+            const uint32_t dshu = load_u32_aligned(&bu.d);
+            const uint32_t slu  = load_u32_aligned(bu.scales_l);
+            const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+            const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+            const uint32_t qu = load_u32_aligned(bu.qs + sb * 16 + q);
+            const int u0 = (int)((uint8_t)s_lut[qu & 0xFu]
+                         | ((uint32_t)(uint8_t)s_lut[(qu >> 8)  & 0xFu] << 8)
+                         | ((uint32_t)(uint8_t)s_lut[(qu >> 16) & 0xFu] << 16)
+                         | ((uint32_t)(uint8_t)s_lut[(qu >> 24) & 0xFu] << 24));
+            const int u1 = (int)((uint8_t)s_lut[(qu >> 4)  & 0xFu]
+                         | ((uint32_t)(uint8_t)s_lut[(qu >> 12) & 0xFu] << 8)
+                         | ((uint32_t)(uint8_t)s_lut[(qu >> 20) & 0xFu] << 16)
+                         | ((uint32_t)(uint8_t)s_lut[(qu >> 28) & 0xFu] << 24));
+
+            for (int m = 0; m < n_match; ++m) {
+                const BlockQ8_1 & xb = X[(size_t)s_match_toks[m] * nb_q8 + b * 8 + sb];
+                const float dx = fp16_to_f32(xb.d);
+                const int x0 = load_i32_aligned(xb.qs + q);
+                const int x1 = load_i32_aligned(xb.qs + q + 16);
+                ag[m] += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                au[m] += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+            }
+        }
+
+        for (int m = 0; m < n_match; ++m) {
+            const float sg = warp_sum32(ag[m]);
+            const float su = warp_sum32(au[m]);
+            if (lane == 0) s_out[m][r_loc] = silu_f32(sg) * su;
+        }
+    }
+    __syncthreads();
+
+    if (wave_id < n_match) {
+        wave32_store_q8_1(s_out[wave_id][lane], act_q8_out + (size_t)s_match_slots[wave_id] * nb_out + out_blk, lane);
+    }
+}
+
+template <int T_COLS>
+__global__ __launch_bounds__(128)
+void kernel_moe_q4_k_down_reduce_ptrs_dedup(
+    const BlockQ4_K * const * __restrict__ down_ptrs,
+    const BlockQ8_1 * __restrict__ act_q8,
+    const float * __restrict__ expert_weights,
+    const float * __restrict__ shared_out,
+    float * __restrict__ out,
+    int M, int K, int n_used)
+{
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + wave_id;
+    if (row >= M) return;
+
+    const int total_slots = T_COLS * n_used;
+    const int nb_k  = K >> 8;
+    const int nb_q8 = K >> 5;
+    const int pair = lane >> 3;
+    const int q    = lane & 7;
+    const int sb0  = pair * 2;
+    const int sb1  = sb0 + 1;
+
+    __shared__ const BlockQ4_K * s_ptrs[32];
+    __shared__ float             s_ews[32];
+    if (threadIdx.x < total_slots) {
+        s_ptrs[threadIdx.x] = down_ptrs[threadIdx.x];
+        s_ews[threadIdx.x]  = expert_weights[threadIdx.x];
+    }
+    __syncthreads();
+
+    float total[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) total[t] = 0.0f;
+
+    for (int s = 0; s < total_slots; ++s) {
+        const BlockQ4_K * w_exp = s_ptrs[s];
+        if (!w_exp) continue;
+        bool seen = false;
+        for (int p = 0; p < s; ++p) {
+            if (s_ptrs[p] == w_exp) { seen = true; break; }
+        }
+        if (seen) continue;
+
+        const BlockQ4_K * wr = w_exp + (size_t)row * nb_k;
+        for (int b = 0; b < nb_k; ++b) {
+            const BlockQ4_K & blk = wr[b];
+            const uint32_t dd = load_u32_aligned(&blk.d);
+            const float d    = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
+            const float dmin = fp16_to_f32((uint16_t)(dd >> 16));
+            uint32_t sc0, m0, sc1, m1;
+            unpack_k4_scales_pair(blk.scales, pair, sc0, m0, sc1, m1);
+            const float ds0 = d * (float)sc0, ds1 = d * (float)sc1;
+            const float dm0 = dmin * (float)m0, dm1 = dmin * (float)m1;
+            const uint32_t ql4 = load_u32_aligned(blk.qs + pair * 32 + q * 4);
+            const int w0 = (int)(ql4 & 0x0F0F0F0Fu);
+            const int w1 = (int)((ql4 >> 4) & 0x0F0F0F0Fu);
+
+            for (int m = s; m < total_slots; ++m) {
+                if (s_ptrs[m] == w_exp) {
+                    const int tok = m / n_used;
+                    const BlockQ8_1 * xb = act_q8 + (size_t)m * nb_q8 + b * 8;
+                    const BlockQ8_1 & x0 = xb[sb0];
+                    const BlockQ8_1 & x1 = xb[sb1];
+                    const uint32_t xds0 = load_u32_aligned(&x0.d);
+                    const uint32_t xds1 = load_u32_aligned(&x1.d);
+                    float sum = (ds0 * fp16_to_f32((uint16_t)(xds0 & 0xFFFFu))) * (float)sdot4(w0, load_i32_aligned(x0.qs + q * 4), 0)
+                              + (ds1 * fp16_to_f32((uint16_t)(xds1 & 0xFFFFu))) * (float)sdot4(w1, load_i32_aligned(x1.qs + q * 4), 0);
+                    if (q == 0) {
+                        sum -= dm0 * fp16_to_f32((uint16_t)(xds0 >> 16))
+                             + dm1 * fp16_to_f32((uint16_t)(xds1 >> 16));
+                    }
+                    total[tok] += s_ews[m] * sum;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        const float s = warp_sum32(total[t]);
+        if (lane == 0) {
+            const float sh = shared_out ? shared_out[(size_t)t * M + row] : 0.0f;
+            out[(size_t)t * M + row] = s + sh;
+        }
     }
 }
 
@@ -1174,6 +1598,18 @@ void kernel_moe_q4_k_down_reduce_ptrs(
 
 void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
                       int M, int K, int T, float scale_const, hipStream_t stream) {
+    // Use 1-WG-per-row 8-wave kernel when M <= 512 and K >= 2048 so all 42 WGPs stay saturated!
+    if (M <= 512 && K >= 2048) {
+        dim3 grid(M), block(256);
+        switch (T) {
+            case 1: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 2: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<2>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 3: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<3>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 4: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            default: throw std::runtime_error("launch_gemv_q8_0: T must be 1..4");
+        }
+        return;
+    }
     dim3 grid((M + 7) / 8), block(128);
     switch (T) {
         case 1: hipLaunchKernelGGL(kernel_gemv_q8_0<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
@@ -1186,12 +1622,12 @@ void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
 
 void launch_gemv_q5_k(const BlockQ5_K * W, const BlockQ8_1 * x, float * y,
                       int M, int K, int T, float scale_const, hipStream_t stream) {
-    dim3 grid((M + 7) / 8), block(128);
+    dim3 block(128);
     switch (T) {
-        case 1: hipLaunchKernelGGL(kernel_gemv_q5_k<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-        case 2: hipLaunchKernelGGL(kernel_gemv_q5_k<2>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-        case 3: hipLaunchKernelGGL(kernel_gemv_q5_k<3>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-        case 4: hipLaunchKernelGGL(kernel_gemv_q5_k<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+        case 1: hipLaunchKernelGGL(kernel_gemv_q5_k_r1<1>, dim3((M + 3) / 4), block, 0, stream, W, x, y, M, K, scale_const); break;
+        case 2: hipLaunchKernelGGL(kernel_gemv_q5_k<2>,    dim3((M + 7) / 8), block, 0, stream, W, x, y, M, K, scale_const); break;
+        case 3: hipLaunchKernelGGL(kernel_gemv_q5_k<3>,    dim3((M + 7) / 8), block, 0, stream, W, x, y, M, K, scale_const); break;
+        case 4: hipLaunchKernelGGL(kernel_gemv_q5_k<4>,    dim3((M + 7) / 8), block, 0, stream, W, x, y, M, K, scale_const); break;
         default: throw std::runtime_error("launch_gemv_q5_k: T must be 1..4");
     }
 }
@@ -1289,7 +1725,7 @@ void launch_moe_iq4_xs_swiglu_q8_dedup(
         launch_moe_iq4_xs_swiglu_q8(W_gate, W_up, x, expert_ids, act_q8_out, M, K, n_used, 1, stream);
         return;
     }
-    dim3 grid(M / 32, n_used * T), block(128);
+    dim3 grid(M / 32, n_used * T), block(256);
     hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_dedup<4>, grid, block, 0, stream,
                        W_gate, W_up, x, expert_ids, act_q8_out, M, K, n_used, T);
 }
@@ -1327,9 +1763,15 @@ void launch_moe_iq4_xs_swiglu_q8_ptrs(
     const BlockIQ4_XS * const * gate_ptrs, const BlockIQ4_XS * const * up_ptrs,
     const BlockQ8_1 * x, BlockQ8_1 * act_q8_out,
     int M, int K, int n_used, int T, hipStream_t stream) {
-    dim3 grid(M / 32, n_used * T), block(128);
-    hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_ptrs, grid, block, 0, stream,
-                       gate_ptrs, up_ptrs, x, act_q8_out, M, K, n_used);
+    if (T == 1) {
+        dim3 grid(M / 32, n_used), block(128);
+        hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_ptrs, grid, block, 0, stream,
+                           gate_ptrs, up_ptrs, x, act_q8_out, M, K, n_used);
+    } else {
+        dim3 grid(M / 32, n_used * T), block(256);
+        hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_ptrs_dedup<4>, grid, block, 0, stream,
+                           gate_ptrs, up_ptrs, x, act_q8_out, M, K, n_used, T);
+    }
 }
 
 void launch_moe_q4_k_down_reduce_ptrs(

@@ -1,0 +1,344 @@
+#pragma once
+
+#include "qwen4/gguf.hpp"
+#include "qwen4/hip_check.hpp"
+#include "qwen4/kernels.hpp"
+#include "qwen4/vram_guard.hpp"
+
+#include <hip/hip_runtime.h>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace qwen4 {
+
+struct EngineOptions {
+    int         max_ctx          = 65536;
+    KvQuantType kv_type          = KvQuantType::Q4_0;
+    bool        enable_mtp       = true;
+    bool        use_ic_draft_head= true;  // 32K Infinity-Cache draft LM head (50 us!)
+    int         draft_vocab_size = 32768;
+    size_t      vram_margin_mib  = 1792;  // Keep >= 1.75 GiB free for GNOME Wayland
+    int         force_resident_moe = -1;  // -1 = auto from VramGuard; >=0 = override
+};
+
+struct EngineStats {
+    int    n_resident_moe_layers = 0;
+    int    n_cached_moe_layers   = 0;
+    int    moe_cache_slots       = 0;
+    size_t vram_allocated_mib    = 0;
+    size_t sysfs_vram_used_mib   = 0;
+    uint64_t moe_cache_hits      = 0;
+    uint64_t moe_cache_misses    = 0;
+};
+
+struct ProfileBreakdown {
+    double resident_ms   = 0.0;
+    double cached_ms     = 0.0;
+    double head_ms       = 0.0;
+    double cpu_gather_ms = 0.0;
+    double mtp_draft_ms  = 0.0;
+    double rollback_ms   = 0.0;
+    uint64_t trunk_calls = 0;
+    uint64_t mtp_calls   = 0;
+};
+
+struct MtpStats {
+    uint64_t total_tokens      = 0;
+    uint64_t draft_proposed    = 0;
+    uint64_t draft_accepted    = 0;
+    uint64_t verify_calls      = 0;
+    uint64_t acc_by_slot[4]    = {};
+    double   decode_ms         = 0.0;
+};
+
+// Complete bespoke C++20/HIP RDNA3 (gfx1100) inference engine for Qwen4-35B-A3B.
+class Qwen4Engine {
+public:
+    Qwen4Engine() = default;
+    ~Qwen4Engine();
+
+    Qwen4Engine(const Qwen4Engine &) = delete;
+    Qwen4Engine & operator=(const Qwen4Engine &) = delete;
+
+    void load(const std::string & first_shard_path, const EngineOptions & opts = {});
+    void reset_kv_and_state();
+
+    // Advance trunk by T tokens (1 <= T <= 4) starting at current pos_.
+    // If compute_logits is true, computes full 248,320 logits for all T tokens into d_logits_.
+    // Advances pos_ by T and appends tokens to token_history_.
+    void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true);
+
+    // Prefill an arbitrary-length prompt in chunks of T=4 (only computes logits on final chunk).
+    void prefill(const std::vector<int32_t> & prompt_tokens);
+
+    // Copy logits for token index `tok_idx` (0..T-1) of the last forward_trunk() call to host.
+    void get_logits(std::vector<float> & out, int tok_idx = 0) const;
+
+    // Argmax over last forward_trunk()'s logits for token index `tok_idx` (0..T-1).
+    int32_t argmax_trunk(int tok_idx = 0);
+
+    // Generate `n_tokens` greedily without MTP (T=1 baseline).
+    std::vector<int32_t> generate_greedy_t1(int32_t first_token, int n_tokens, double & out_ms);
+
+    // Generate `n_tokens` greedily with NextN MTP speculative decoding (n_draft = 1..3).
+    // 100% lossless exact greedy equivalence to T=1!
+    std::vector<int32_t> generate_greedy_mtp(int32_t first_token, int n_tokens, int n_draft, MtpStats & out_stats);
+
+    // Enable/disable hipGraph capture for the resident trunk layers (T=1..4)
+    void set_use_hip_graph(bool enable);
+    bool use_hip_graph() const { return use_hip_graph_; }
+
+    // Set artificial starting position (for 256K long-context synthetic KV benchmarking!)
+    void set_synthetic_context_len(int ctx_len);
+
+    int pos() const { return pos_; }
+    const ModelConfig & config() const { return gguf_.config(); }
+    const EngineStats & stats() const { return stats_; }
+    void set_profile(bool enable) { profile_enabled_ = enable; prof_ = {}; }
+    const ProfileBreakdown & profile() const { return prof_; }
+
+private:
+    struct LayerWeights {
+        bool is_recurrent = true;
+        bool is_ple       = false;
+        bool moe_resident = false; // true = GPU VRAM, false = pinned RAM + LRU cache
+
+        // Hyper-Connections
+        DeviceBuffer hc_attn_norm;        // F32 [8192]
+        DeviceBuffer hc_attn_down_inject; // Q8_0 (trunk) or Q5_K (blk.40) [8192, 260]
+        DeviceBuffer hc_attn_up;          // Q6_K (trunk) or Q5_K (blk.40) [256, 8192]
+        GgmlType     hc_down_type = GgmlType::Q8_0;
+        GgmlType     hc_up_type   = GgmlType::Q6_K;
+
+        DeviceBuffer hc_ffn_norm;         // F32 [8192]
+        DeviceBuffer hc_ffn_down_inject;
+        DeviceBuffer hc_ffn_up;
+
+        // GDN (30 layers)
+        DeviceBuffer attn_qkv_gate;       // Q5_K [2048, 12288]
+        DeviceBuffer ssm_conv1d;          // F32 [4, 8192]
+        DeviceBuffer ssm_dt;              // F32 [32]
+        DeviceBuffer ssm_a;               // F32 [32]
+        DeviceBuffer ssm_beta_alpha;      // Q8_0 [2048, 64]
+        DeviceBuffer ssm_norm;            // F32 [128]
+        DeviceBuffer ssm_out;             // Q8_0 [4096, 2048]
+
+        // QSA (10 trunk + blk.40)
+        DeviceBuffer attn_q;              // Q8_0 / Q5_K [2048, 8192]
+        DeviceBuffer attn_k;              // Q8_0 / Q5_K [2048, 512]
+        DeviceBuffer attn_v;              // Q8_0 / Q5_K [2048, 512]
+        DeviceBuffer attn_output;         // Q8_0 / Q5_K [4096, 2048]
+        GgmlType     attn_type = GgmlType::Q8_0;
+        DeviceBuffer attn_q_norm;         // F32 [256]
+        DeviceBuffer attn_k_norm;         // F32 [256]
+        DeviceBuffer idx_q_proj;          // BF16 [2048, 512]
+        DeviceBuffer idx_k_proj;          // BF16 [2048, 128]
+        DeviceBuffer idx_q_norm;          // F32 [128]
+        DeviceBuffer idx_k_norm;          // F32 [128]
+
+        // Layer-1 PLE
+        DeviceBuffer ple_key;             // BF16 [2048, 8192]
+        DeviceBuffer ple_value;           // BF16 [2048, 2048]
+        DeviceBuffer ple_norm_key;        // F32 [8192]
+        DeviceBuffer ple_norm_query;      // F32 [8192]
+        DeviceBuffer ple_norm_conv;       // F32 [8192]
+        DeviceBuffer ple_conv1d;          // F16 [4, 8192]
+
+        // MoE Router + Shared Expert
+        DeviceBuffer ffn_gate_inp;        // F32 [2048, 256]
+        DeviceBuffer ffn_gate_inp_shexp;  // F32 [2048]
+        DeviceBuffer ffn_gate_shexp;      // Q8_0 / Q5_K [2048, 512]
+        DeviceBuffer ffn_up_shexp;        // Q8_0 / Q5_K [2048, 512]
+        DeviceBuffer ffn_down_shexp;      // Q8_0 / Q5_K [512, 2048]
+        GgmlType     shexp_type = GgmlType::Q8_0;
+
+        // MoE Experts: EITHER GPU resident OR pinned host backing
+        DeviceBuffer ffn_gate_exps_gpu;
+        DeviceBuffer ffn_up_exps_gpu;
+        DeviceBuffer ffn_down_exps_gpu;
+        PinnedBuffer ffn_gate_exps_host;
+        PinnedBuffer ffn_up_exps_host;
+        PinnedBuffer ffn_down_exps_host;
+        GgmlType     moe_gate_type = GgmlType::IQ4_XS;
+        GgmlType     moe_down_type = GgmlType::Q4_K;
+    };
+
+    struct MtpExtraWeights {
+        DeviceBuffer enorm;        // F32 [2048]
+        DeviceBuffer hnorm;        // F32 [8192]
+        DeviceBuffer eh_proj;      // Q5_K [4096, 2048]
+        DeviceBuffer hc_head_norm; // F32 [8192]
+        DeviceBuffer hc_head_down; // Q5_K [8192, 256]
+        DeviceBuffer hc_head_up;   // Q5_K [256, 8192]
+    };
+
+    struct GdnState {
+        DeviceBuffer conv_state; // [3, 8192] F32
+        DeviceBuffer ssm_state;  // [32, 128, 128] F32
+        DeviceBuffer conv_snaps; // [3, 3, 8192] F32 (for zero-replay T=2..4 MTP rollback!)
+        DeviceBuffer ssm_snaps;  // [3, 32, 128, 128] F32
+    };
+
+    struct QsaCache {
+        DeviceBuffer k_cache;    // [2, max_ctx, 8 blocks] Q4_0 or Q8_0
+        DeviceBuffer v_cache;    // [2, max_ctx, 8 blocks] Q4_0 or Q8_0
+        DeviceBuffer k_raw_ring; // [16, 128] FP16
+        DeviceBuffer k_pooled;   // [max_ctx/4, 128] FP16
+    };
+
+    // GPU MoE LRU Cache for non-resident layers
+    struct MoeLruCache {
+        int n_slots = 0;
+        size_t gate_exp_bytes = 0;
+        size_t up_exp_bytes   = 0;
+        size_t down_exp_bytes = 0;
+
+        DeviceBuffer d_gate_pool;
+        DeviceBuffer d_up_pool;
+        DeviceBuffer d_down_pool;
+
+        // Per-slot owner: (layer, expert) or (-1, -1)
+        std::vector<int16_t> slot_layer;
+        std::vector<int16_t> slot_expert;
+        std::vector<uint64_t> slot_stamp;
+        uint64_t clock_tick = 1;
+
+        // Direct lookup: layer [0..39] x expert [0..255] -> slot index or -1
+        int32_t lookup[40][256];
+
+        void init(int slots);
+        void reset();
+        int  find_or_evict(int layer, int expert, bool & was_hit);
+    };
+
+    // Internal helpers
+    void upload_tensor(const std::string & name, DeviceBuffer & dst, GgmlType * out_type = nullptr);
+    void load_tensor_pinned(const std::string & name, PinnedBuffer & dst);
+    void gather_token_embd_cpu(const int32_t * tokens, int T, float * dst);
+    void gather_ple_embd_cpu(const int32_t * tokens, int T, int pos0, float * dst);
+
+    void run_hc_mix(
+        const float * d_res_hc,
+        const DeviceBuffer & w_norm, const DeviceBuffer & w_down, GgmlType down_type,
+        const DeviceBuffer & w_up, GgmlType up_type,
+        bool has_inject, int T);
+    void run_layer(int il, int pos0, int T, bool is_mtp_layer = false,
+                   const int32_t * d_pos0 = nullptr, bool save_snaps = false);
+    void run_cached_moe(int il, int T, bool router_already_copied = false);
+    int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
+                               bool compute_logits = true);
+    void restore_recurrent_snapshot(int snap_idx);
+    void invalidate_graphs();
+
+    GgufModelFile gguf_;
+    EngineOptions opts_;
+    EngineStats   stats_;
+    hipStream_t   stream_     = nullptr;
+    hipStream_t   dma_stream_ = nullptr;
+    hipEvent_t    ev_router_  = nullptr;
+    hipEvent_t    ev_dma_     = nullptr;
+
+    // Host mmap pointers for embeddings (zero VRAM cost!)
+    const BlockQ5_K   * h_tok_embd_   = nullptr;
+    const BlockIQ4_NL * h_ple_embd_   = nullptr;
+
+    // Global head weights
+    DeviceBuffer d_out_hc_norm_; // F32 [8192]
+    DeviceBuffer d_out_hc_down_; // Q8_0 [8192, 256]
+    DeviceBuffer d_out_hc_up_;   // Q8_0 [256, 8192]
+    DeviceBuffer d_output_w_;    // Q6_K [2048, 248320]
+    DeviceBuffer d_draft_head_w_;// Q6_K [2048, 32768] (52.5 MiB -> fits in 80 MiB Infinity Cache!)
+
+    std::vector<LayerWeights> layers_; // 40 trunk + 1 optional blk.40 MTP
+    MtpExtraWeights           mtp_w_;
+
+    // Persistent States & Caches
+    std::vector<GdnState> gdn_states_;      // indexed by layer 0..39 (non-empty for GDN)
+    std::vector<QsaCache> qsa_caches_;      // indexed by layer 0..40 (non-empty for QSA)
+    DeviceBuffer          d_ple_conv_hist_; // [9, 8192] F32
+    DeviceBuffer          d_ple_conv_snaps_;// [3, 9, 8192] F32
+    DeviceBuffer          d_pos0_;          // [1] int32_t (for hipGraph dynamic pos0!)
+    DeviceBuffer          d_pos0_mtp_;      // [1] int32_t (for blk.40 MTP hipGraph!)
+    DeviceBuffer          d_prefill_h_prev_;// [8192] F32 (cross-chunk carryover for MTP prefill!)
+
+    // Captured hipGraphs for all resident trunk layers blk.0..n_res-1 (indexed by T=1..4)
+    hipGraphExec_t        resident_graphs_[5] = {};
+    bool                  resident_graph_ready_[5] = {};
+    // Captured hipGraphs for blk.40 MTP draft steps (0: A->B, 1: B->A)
+    hipGraphExec_t        mtp_graphs_[2] = {};
+    bool                  mtp_graph_ready_[2] = {};
+
+    MoeLruCache moe_cache_;
+
+    // Scratch Activation Buffers (sized for max T=4, 100% hipGraph-safe!)
+    static constexpr int kMaxT = 4;
+    PinnedBuffer h_emb_pin_;       // [kMaxT, 2048] F32
+    PinnedBuffer h_ple_pin_;       // [kMaxT, 2048] F32
+    PinnedBuffer h_router_ids_pin_;// [kMaxT * 8] int32_t
+    PinnedBuffer h_exp_ptrs_pin_;  // 3 * [kMaxT * 8] void*
+    PinnedBuffer h_argmax_pin_;    // [kMaxT] int32_t
+
+    DeviceBuffer d_emb_;           // [kMaxT, 2048] F32
+    DeviceBuffer d_ple_emb_;       // [kMaxT, 2048] F32
+    DeviceBuffer d_res_hc_;        // [kMaxT, 8192] F32
+    DeviceBuffer d_h_nextn_;       // [kMaxT, 8192] F32 (trunk residual before final head)
+    DeviceBuffer d_h_mtp_a_;       // [8192] F32
+    DeviceBuffer d_h_mtp_b_;       // [8192] F32
+    DeviceBuffer d_mtp_enorm_;     // [2048] F32
+    DeviceBuffer d_mtp_hnorm_;     // [8192] F32
+    DeviceBuffer d_mtp_eh_q8_;     // [4 * 128] BlockQ8_1
+
+    DeviceBuffer d_hc_xn_f32_;     // [kMaxT, 8192] F32
+    DeviceBuffer d_hc_xn_q8_;      // [kMaxT, 256] BlockQ8_1
+    DeviceBuffer d_hc_lo_inj_;     // [kMaxT, 260] F32
+    DeviceBuffer d_hc_lo_q8_;      // [kMaxT, 8] BlockQ8_1 (for Q8_0 / Q5_K hc_up!)
+    DeviceBuffer d_hc_gate_;       // [kMaxT, 8192] F32
+    DeviceBuffer d_cur_f32_;       // [kMaxT, 2048] F32
+    DeviceBuffer d_cur_q8_;        // [kMaxT, 64] BlockQ8_1
+    DeviceBuffer d_branch_out_;    // [kMaxT, 2048] F32
+
+    // GDN / QSA / PLE scratch
+    DeviceBuffer d_qkvz_;          // [kMaxT, 12288] F32
+    DeviceBuffer d_qkv_conv_;      // [kMaxT, 8192] F32
+    DeviceBuffer d_ba_;            // [kMaxT, 64] F32
+    DeviceBuffer d_attn_out_q8_;   // [kMaxT, 128] BlockQ8_1 (4096 floats)
+
+    DeviceBuffer d_q_full_;        // [kMaxT, 8192] F32
+    DeviceBuffer d_k_in_;          // [kMaxT, 512] F32
+    DeviceBuffer d_v_in_;          // [kMaxT, 512] F32
+    DeviceBuffer d_q_rot_;         // [kMaxT, 4096] F32
+    DeviceBuffer d_q_gate_;        // [kMaxT, 4096] F32
+    DeviceBuffer d_idx_q_;         // [kMaxT, 512] F32
+    DeviceBuffer d_idx_k_;         // [kMaxT, 128] F32
+    DeviceBuffer d_idx_scores_;    // [kMaxT, max_ctx/4] F32
+    DeviceBuffer d_idx_sel_;       // [kMaxT, 512] int32_t
+
+    DeviceBuffer d_ple_key_;       // [kMaxT, 8192] F32
+    DeviceBuffer d_ple_val_;       // [kMaxT, 2048] F32
+
+    // MoE scratch
+    DeviceBuffer d_router_logits_; // [kMaxT, 256] F32
+    DeviceBuffer d_router_ids_;    // [kMaxT, 8] int32_t
+    DeviceBuffer d_router_ews_;    // [kMaxT, 8] F32
+    DeviceBuffer d_shexp_mid_f32_; // [kMaxT, 512] F32
+    DeviceBuffer d_shexp_mid_q8_;  // [kMaxT, 16] BlockQ8_1
+    DeviceBuffer d_shexp_out_;     // [kMaxT, 2048] F32
+    DeviceBuffer d_moe_act_q8_;    // [kMaxT * 8, 16] BlockQ8_1
+    DeviceBuffer d_exp_ptrs_;      // 3 * [kMaxT * 8] void*
+
+    // Output logits & argmax
+    DeviceBuffer d_logits_;        // [kMaxT, 248320] F32
+    DeviceBuffer d_argmax_id_;     // [kMaxT] int32_t
+
+    // Sequence state
+    int pos_ = 0;
+    int mtp_pos_ = 0;
+    std::vector<int32_t> token_history_;
+    bool use_hip_graph_ = false;
+    bool profile_enabled_ = false;
+    ProfileBreakdown prof_;
+};
+
+} // namespace qwen4

@@ -174,6 +174,10 @@ void GgufModelFile::parse_shard(int shard_idx, const std::string & path) {
         sh.mmap_base = nullptr;
         throw std::runtime_error("mmap failed: " + path);
     }
+    // Shard 2 holds 10.7 GiB PLE n-gram table accessed by random hash rows: disable kernel 128 KiB readahead thrashing!
+    if (shard_idx > 0) {
+        (void)madvise(sh.mmap_base, sh.file_size, MADV_RANDOM);
+    }
 
     Cursor c{reinterpret_cast<const uint8_t *>(sh.mmap_base),
              reinterpret_cast<const uint8_t *>(sh.mmap_base) + sh.file_size};

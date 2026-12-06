@@ -1,0 +1,1200 @@
+#include "qwen4/engine.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+namespace qwen4 {
+
+namespace {
+
+inline float fp16_to_f32_host(uint16_t h) {
+    uint32_t s = (h >> 15) & 1u;
+    uint32_t e = (h >> 10) & 31u;
+    uint32_t m = h & 1023u;
+    if (e == 0) return (m == 0) ? (s ? -0.0f : 0.0f) : std::ldexp((s ? -1.0f : 1.0f) * (float)m, -24);
+    if (e == 31) return 0.0f;
+    uint32_t f = (s << 31) | ((e + 112) << 23) | (m << 13);
+    float out;
+    std::memcpy(&out, &f, 4);
+    return out;
+}
+
+inline void get_scale_min_k4_host(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        m = (q[j + 4] >> 4)  | ((q[j - 0] >> 6) << 4);
+    }
+}
+
+void dequant_q5_k_row_host(const BlockQ5_K * blk, float * out, int n) {
+    const int nb = n / 256;
+    for (int b = 0; b < nb; ++b) {
+        const float d = fp16_to_f32_host(blk[b].d);
+        const float dmin = fp16_to_f32_host(blk[b].dmin);
+        const uint8_t * ql = blk[b].qs;
+        const uint8_t * qh = blk[b].qh;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t sc, m;
+            get_scale_min_k4_host(is + 0, blk[b].scales, sc, m);
+            const float d1 = d * sc, m1 = dmin * m;
+            get_scale_min_k4_host(is + 1, blk[b].scales, sc, m);
+            const float d2 = d * sc, m2 = dmin * m;
+            for (int l = 0; l < 32; ++l) {
+                out[b * 256 + j + l]      = d1 * ((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
+                out[b * 256 + j + 32 + l] = d2 * ((ql[l] >> 4)  + ((qh[l] & u2) ? 16 : 0)) - m2;
+            }
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+void dequant_iq4_nl_row_host(const BlockIQ4_NL * blk, float * out, int n) {
+    const int nb = n / 32;
+    for (int b = 0; b < nb; ++b) {
+        const float d = fp16_to_f32_host(blk[b].d);
+        for (int j = 0; j < 16; ++j) {
+            out[b * 32 + j]      = d * (float)KVALUES_IQ4NL[blk[b].qs[j] & 0xF];
+            out[b * 32 + 16 + j] = d * (float)KVALUES_IQ4NL[blk[b].qs[j] >> 4];
+        }
+    }
+}
+
+std::string blk_name(int il, const char * suffix) {
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "blk.%d.%s", il, suffix);
+    return std::string(buf);
+}
+
+void launch_gemv_auto(
+    GgmlType t, const void * W, const BlockQ8_1 * x_q8, float * y,
+    int M, int K, int T, float scale_const, hipStream_t stream)
+{
+    switch (t) {
+        case GgmlType::Q8_0:
+            launch_gemv_q8_0(static_cast<const BlockQ8_0 *>(W), x_q8, y, M, K, T, scale_const, stream);
+            break;
+        case GgmlType::Q5_K:
+            launch_gemv_q5_k(static_cast<const BlockQ5_K *>(W), x_q8, y, M, K, T, scale_const, stream);
+            break;
+        case GgmlType::Q6_K:
+            launch_gemv_q6_k(static_cast<const BlockQ6_K *>(W), x_q8, y, M, K, T, scale_const, stream);
+            break;
+        default:
+            throw std::runtime_error(std::string("launch_gemv_auto: unsupported type ") + ggml_type_info(t).name);
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// GPU MoE LRU Cache
+// ============================================================================
+
+void Qwen4Engine::MoeLruCache::init(int slots) {
+    n_slots = slots;
+    gate_exp_bytes = (size_t)512 * (2048 / 256) * sizeof(BlockIQ4_XS); // 557,056 B
+    up_exp_bytes   = gate_exp_bytes;
+    down_exp_bytes = (size_t)2048 * (512 / 256) * sizeof(BlockQ4_K);   // 589,824 B
+
+    if (slots > 0) {
+        d_gate_pool.alloc((size_t)slots * gate_exp_bytes);
+        d_up_pool.alloc((size_t)slots * up_exp_bytes);
+        d_down_pool.alloc((size_t)slots * down_exp_bytes);
+    }
+    slot_layer.assign(slots, -1);
+    slot_expert.assign(slots, -1);
+    slot_stamp.assign(slots, 0);
+    reset();
+}
+
+void Qwen4Engine::MoeLruCache::reset() {
+    std::fill(slot_layer.begin(), slot_layer.end(), (int16_t)-1);
+    std::fill(slot_expert.begin(), slot_expert.end(), (int16_t)-1);
+    std::fill(slot_stamp.begin(), slot_stamp.end(), (uint64_t)0);
+    std::memset(lookup, -1, sizeof(lookup));
+    clock_tick = 1;
+}
+
+int Qwen4Engine::MoeLruCache::find_or_evict(int layer, int expert, bool & was_hit) {
+    int32_t s = lookup[layer][expert];
+    if (s >= 0) {
+        was_hit = true;
+        slot_stamp[s] = ++clock_tick;
+        return s;
+    }
+    was_hit = false;
+    // Find oldest (or empty) slot
+    int best = 0;
+    uint64_t best_ts = slot_stamp[0];
+    for (int i = 1; i < n_slots; ++i) {
+        if (slot_stamp[i] < best_ts) {
+            best_ts = slot_stamp[i];
+            best = i;
+            if (best_ts == 0) break;
+        }
+    }
+    if (slot_layer[best] >= 0) {
+        lookup[slot_layer[best]][slot_expert[best]] = -1;
+    }
+    slot_layer[best]  = (int16_t)layer;
+    slot_expert[best] = (int16_t)expert;
+    slot_stamp[best]  = ++clock_tick;
+    lookup[layer][expert] = best;
+    return best;
+}
+
+// ============================================================================
+// Lifecycle & Safe VRAM-Guarded Model Loader
+// ============================================================================
+
+Qwen4Engine::~Qwen4Engine() {
+    invalidate_graphs();
+    if (ev_router_)  { (void)hipEventDestroy(ev_router_);   ev_router_  = nullptr; }
+    if (ev_dma_)     { (void)hipEventDestroy(ev_dma_);      ev_dma_     = nullptr; }
+    if (dma_stream_) { (void)hipStreamDestroy(dma_stream_); dma_stream_ = nullptr; }
+    if (stream_) {
+        (void)hipStreamSynchronize(stream_);
+        (void)hipStreamDestroy(stream_);
+        stream_ = nullptr;
+    }
+}
+
+void Qwen4Engine::set_use_hip_graph(bool enable) {
+    if (use_hip_graph_ != enable) {
+        use_hip_graph_ = enable;
+        if (!enable) invalidate_graphs();
+    }
+}
+
+void Qwen4Engine::invalidate_graphs() {
+    for (int t = 0; t <= 4; ++t) {
+        if (resident_graphs_[t]) {
+            (void)hipGraphExecDestroy(resident_graphs_[t]);
+            resident_graphs_[t] = nullptr;
+        }
+        resident_graph_ready_[t] = false;
+    }
+    for (int m = 0; m < 2; ++m) {
+        if (mtp_graphs_[m]) {
+            (void)hipGraphExecDestroy(mtp_graphs_[m]);
+            mtp_graphs_[m] = nullptr;
+        }
+        mtp_graph_ready_[m] = false;
+    }
+}
+
+void Qwen4Engine::upload_tensor(const std::string & name, DeviceBuffer & dst, GgmlType * out_type) {
+    const auto & info = gguf_.require_tensor(name);
+    if (out_type) *out_type = info.type;
+    dst.alloc(info.nbytes);
+    HIP_CHECK(hipMemcpy(dst.ptr, gguf_.tensor_data(info), info.nbytes, hipMemcpyHostToDevice));
+}
+
+void Qwen4Engine::load_tensor_pinned(const std::string & name, PinnedBuffer & dst) {
+    const auto & info = gguf_.require_tensor(name);
+    dst.alloc(info.nbytes);
+    std::memcpy(dst.ptr, gguf_.tensor_data(info), info.nbytes);
+}
+
+void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions & opts) {
+    opts_ = opts;
+    VramGuard::assert_safe_idle(0);
+
+    HIP_CHECK(hipStreamCreate(&stream_));
+    HIP_CHECK(hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking));
+    HIP_CHECK(hipEventCreateWithFlags(&ev_router_, hipEventDisableTiming));
+    HIP_CHECK(hipEventCreateWithFlags(&ev_dma_,    hipEventDisableTiming));
+    init_attn_gdn_scratch();
+    gguf_.open(first_shard_path);
+
+    const auto & cfg = gguf_.config();
+    const int n_trunk = (int)cfg.n_layer_main(); // 40
+    const bool has_mtp = opts_.enable_mtp && (cfg.n_layer_nextn > 0) &&
+                         (gguf_.find_tensor("blk.40.nextn.eh_proj.weight") != nullptr);
+    const int n_total_layers = has_mtp ? (n_trunk + 1) : n_trunk;
+
+    // 1. Host mmap pointers for embeddings (0 MiB VRAM!)
+    const auto & tok_info = gguf_.require_tensor("token_embd.weight");
+    if (tok_info.type != GgmlType::Q5_K) throw std::runtime_error("Expected token_embd.weight to be Q5_K");
+    h_tok_embd_ = reinterpret_cast<const BlockQ5_K *>(gguf_.tensor_data(tok_info));
+
+    const auto * ple_info = gguf_.find_tensor("per_layer_token_embd.weight");
+    if (ple_info) {
+        if (ple_info->type != GgmlType::IQ4_NL) throw std::runtime_error("Expected per_layer_token_embd.weight to be IQ4_NL");
+        h_ple_embd_ = reinterpret_cast<const BlockIQ4_NL *>(gguf_.tensor_data(*ple_info));
+    }
+
+    // 2. Upload global head weights + 32K Infinity-Cache draft LM head
+    upload_tensor("output_hc_norm.weight", d_out_hc_norm_);
+    upload_tensor("output_hc_down.weight", d_out_hc_down_);
+    upload_tensor("output_hc_up.weight",   d_out_hc_up_);
+    upload_tensor("output.weight",         d_output_w_);
+
+    if (has_mtp && opts_.use_ic_draft_head) {
+        const int dv = std::min((int)cfg.n_vocab, opts_.draft_vocab_size);
+        const size_t draft_bytes = (size_t)dv * (cfg.n_embd / 256) * sizeof(BlockQ6_K);
+        d_draft_head_w_.alloc(draft_bytes);
+        HIP_CHECK(hipMemcpy(d_draft_head_w_.ptr, d_output_w_.ptr, draft_bytes, hipMemcpyDeviceToDevice));
+    }
+
+    // 3. Upload all DENSE weights for all layers (blk.0..39 + optional blk.40)
+    layers_.resize(n_total_layers);
+    gdn_states_.resize(n_trunk);
+    qsa_caches_.resize(n_total_layers);
+
+    for (int il = 0; il < n_total_layers; ++il) {
+        auto & L = layers_[il];
+        L.is_recurrent = (il < n_trunk) ? cfg.is_recurrent[il] : false;
+        L.is_ple       = (il == (int)gguf_.ple().layer_idx) && (h_ple_embd_ != nullptr);
+
+        upload_tensor(blk_name(il, "hc_attn_norm.weight"),        L.hc_attn_norm);
+        upload_tensor(blk_name(il, "hc_attn_down_inject.weight"), L.hc_attn_down_inject, &L.hc_down_type);
+        upload_tensor(blk_name(il, "hc_attn_up.weight"),          L.hc_attn_up,          &L.hc_up_type);
+
+        upload_tensor(blk_name(il, "hc_ffn_norm.weight"),         L.hc_ffn_norm);
+        upload_tensor(blk_name(il, "hc_ffn_down_inject.weight"),  L.hc_ffn_down_inject);
+        upload_tensor(blk_name(il, "hc_ffn_up.weight"),           L.hc_ffn_up);
+
+        if (L.is_recurrent) {
+            upload_tensor(blk_name(il, "attn_qkv_gate.weight"),   L.attn_qkv_gate);
+            upload_tensor(blk_name(il, "ssm_conv1d.weight"),      L.ssm_conv1d);
+            upload_tensor(blk_name(il, "ssm_dt.bias"),            L.ssm_dt);
+            upload_tensor(blk_name(il, "ssm_a"),                  L.ssm_a);
+            upload_tensor(blk_name(il, "ssm_beta_alpha.weight"),  L.ssm_beta_alpha);
+            upload_tensor(blk_name(il, "ssm_norm.weight"),        L.ssm_norm);
+            upload_tensor(blk_name(il, "ssm_out.weight"),         L.ssm_out);
+        } else {
+            upload_tensor(blk_name(il, "attn_q.weight"),          L.attn_q, &L.attn_type);
+            upload_tensor(blk_name(il, "attn_k.weight"),          L.attn_k);
+            upload_tensor(blk_name(il, "attn_v.weight"),          L.attn_v);
+            upload_tensor(blk_name(il, "attn_output.weight"),     L.attn_output);
+            upload_tensor(blk_name(il, "attn_q_norm.weight"),     L.attn_q_norm);
+            upload_tensor(blk_name(il, "attn_k_norm.weight"),     L.attn_k_norm);
+            upload_tensor(blk_name(il, "indexer.q_proj.weight"),  L.idx_q_proj);
+            upload_tensor(blk_name(il, "indexer.k_proj.weight"),  L.idx_k_proj);
+            upload_tensor(blk_name(il, "indexer.q_norm.weight"),  L.idx_q_norm);
+            upload_tensor(blk_name(il, "indexer.k_norm.weight"),  L.idx_k_norm);
+        }
+
+        if (L.is_ple) {
+            upload_tensor(blk_name(il, "ple_key.weight"),        L.ple_key);
+            upload_tensor(blk_name(il, "ple_value.weight"),      L.ple_value);
+            upload_tensor(blk_name(il, "ple_norm_key.weight"),   L.ple_norm_key);
+            upload_tensor(blk_name(il, "ple_norm_query.weight"), L.ple_norm_query);
+            upload_tensor(blk_name(il, "ple_norm_conv.weight"),  L.ple_norm_conv);
+            upload_tensor(blk_name(il, "ple_conv1d.weight"),     L.ple_conv1d);
+        }
+
+        upload_tensor(blk_name(il, "ffn_gate_inp.weight"),       L.ffn_gate_inp);
+        upload_tensor(blk_name(il, "ffn_gate_inp_shexp.weight"), L.ffn_gate_inp_shexp);
+        upload_tensor(blk_name(il, "ffn_gate_shexp.weight"),     L.ffn_gate_shexp, &L.shexp_type);
+        upload_tensor(blk_name(il, "ffn_up_shexp.weight"),       L.ffn_up_shexp);
+        upload_tensor(blk_name(il, "ffn_down_shexp.weight"),     L.ffn_down_shexp);
+    }
+
+    if (has_mtp) {
+        const int il = n_trunk;
+        upload_tensor(blk_name(il, "nextn.enorm.weight"),        mtp_w_.enorm);
+        upload_tensor(blk_name(il, "nextn.hnorm.weight"),        mtp_w_.hnorm);
+        upload_tensor(blk_name(il, "nextn.eh_proj.weight"),      mtp_w_.eh_proj);
+        upload_tensor(blk_name(il, "nextn.hc_head_norm.weight"), mtp_w_.hc_head_norm);
+        upload_tensor(blk_name(il, "nextn.hc_head_down.weight"), mtp_w_.hc_head_down);
+        upload_tensor(blk_name(il, "nextn.hc_head_up.weight"),   mtp_w_.hc_head_up);
+        // blk.40 MoE experts are always GPU-resident (part of 566 MiB MTP head!)
+        auto & Lm = layers_[il];
+        Lm.moe_resident = true;
+        upload_tensor(blk_name(il, "ffn_gate_exps.weight"), Lm.ffn_gate_exps_gpu, &Lm.moe_gate_type);
+        upload_tensor(blk_name(il, "ffn_up_exps.weight"),   Lm.ffn_up_exps_gpu);
+        upload_tensor(blk_name(il, "ffn_down_exps.weight"), Lm.ffn_down_exps_gpu, &Lm.moe_down_type);
+    }
+
+    // 4. Allocate Persistent States (GDN + zero-replay T=2..4 snapshots, PLE + snaps, QSA KV + Indexer)
+    for (int il = 0; il < n_trunk; ++il) {
+        if (layers_[il].is_recurrent) {
+            gdn_states_[il].conv_state.alloc(3 * 8192 * sizeof(float));
+            gdn_states_[il].ssm_state.alloc((size_t)32 * 128 * 128 * sizeof(float));
+            if (has_mtp) {
+                gdn_states_[il].conv_snaps.alloc((size_t)3 * 3 * 8192 * sizeof(float));
+                gdn_states_[il].ssm_snaps.alloc((size_t)3 * 32 * 128 * 128 * sizeof(float));
+            }
+        }
+    }
+    d_ple_conv_hist_.alloc(9 * 8192 * sizeof(float));
+    if (has_mtp) {
+        d_ple_conv_snaps_.alloc((size_t)3 * 9 * 8192 * sizeof(float));
+    }
+    d_pos0_.alloc(sizeof(int32_t));
+    d_pos0_mtp_.alloc(sizeof(int32_t));
+    d_prefill_h_prev_.alloc(8192 * sizeof(float));
+
+    const size_t kv_blk_sz = (opts_.kv_type == KvQuantType::Q4_0) ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
+    const size_t kv_layer_bytes = (size_t)2 * opts_.max_ctx * 8 * kv_blk_sz;
+    const size_t pool_layer_bytes = (size_t)(opts_.max_ctx / 4) * 128 * sizeof(uint16_t);
+    for (int il = 0; il < n_total_layers; ++il) {
+        if (!layers_[il].is_recurrent) {
+            qsa_caches_[il].k_cache.alloc(kv_layer_bytes);
+            qsa_caches_[il].v_cache.alloc(kv_layer_bytes);
+            qsa_caches_[il].k_raw_ring.alloc(16 * 128 * sizeof(uint16_t));
+            qsa_caches_[il].k_pooled.alloc(pool_layer_bytes);
+        }
+    }
+
+    // 5. Allocate Scratch Buffers (hipGraph-safe fixed addresses!)
+    h_emb_pin_.alloc(kMaxT * 2048 * sizeof(float));
+    h_ple_pin_.alloc(kMaxT * 2048 * sizeof(float));
+    h_router_ids_pin_.alloc(kMaxT * 8 * sizeof(int32_t));
+    h_exp_ptrs_pin_.alloc(3 * kMaxT * 8 * sizeof(void *));
+    h_argmax_pin_.alloc(kMaxT * sizeof(int32_t));
+
+    d_emb_.alloc(kMaxT * 2048 * sizeof(float));
+    d_ple_emb_.alloc(kMaxT * 2048 * sizeof(float));
+    d_res_hc_.alloc(kMaxT * 8192 * sizeof(float));
+    d_h_nextn_.alloc(kMaxT * 8192 * sizeof(float));
+    d_h_mtp_a_.alloc(8192 * sizeof(float));
+    d_h_mtp_b_.alloc(8192 * sizeof(float));
+    d_mtp_enorm_.alloc(2048 * sizeof(float));
+    d_mtp_hnorm_.alloc(8192 * sizeof(float));
+    d_mtp_eh_q8_.alloc(4 * (4096 / 32) * sizeof(BlockQ8_1));
+
+    d_hc_xn_f32_.alloc(kMaxT * 8192 * sizeof(float));
+    d_hc_xn_q8_.alloc(kMaxT * (8192 / 32) * sizeof(BlockQ8_1));
+    d_hc_lo_inj_.alloc(kMaxT * 260 * sizeof(float));
+    d_hc_lo_q8_.alloc(kMaxT * (256 / 32) * sizeof(BlockQ8_1));
+    d_hc_gate_.alloc(kMaxT * 8192 * sizeof(float));
+    d_cur_f32_.alloc(kMaxT * 2048 * sizeof(float));
+    d_cur_q8_.alloc(kMaxT * (2048 / 32) * sizeof(BlockQ8_1));
+    d_branch_out_.alloc(kMaxT * 2048 * sizeof(float));
+
+    d_qkvz_.alloc(kMaxT * 12288 * sizeof(float));
+    d_qkv_conv_.alloc(kMaxT * 8192 * sizeof(float));
+    d_ba_.alloc(kMaxT * 64 * sizeof(float));
+    d_attn_out_q8_.alloc(kMaxT * (4096 / 32) * sizeof(BlockQ8_1));
+
+    d_q_full_.alloc(kMaxT * 8192 * sizeof(float));
+    d_k_in_.alloc(kMaxT * 512 * sizeof(float));
+    d_v_in_.alloc(kMaxT * 512 * sizeof(float));
+    d_q_rot_.alloc(kMaxT * 4096 * sizeof(float));
+    d_q_gate_.alloc(kMaxT * 4096 * sizeof(float));
+    d_idx_q_.alloc(kMaxT * 512 * sizeof(float));
+    d_idx_k_.alloc(kMaxT * 128 * sizeof(float));
+    d_idx_scores_.alloc((size_t)kMaxT * ((opts_.max_ctx / 4) + 64) * sizeof(float));
+    d_idx_sel_.alloc(kMaxT * 512 * sizeof(int32_t));
+
+    d_ple_key_.alloc(kMaxT * 8192 * sizeof(float));
+    d_ple_val_.alloc(kMaxT * 2048 * sizeof(float));
+
+    d_router_logits_.alloc(kMaxT * 256 * sizeof(float));
+    d_router_ids_.alloc(kMaxT * 8 * sizeof(int32_t));
+    d_router_ews_.alloc(kMaxT * 8 * sizeof(float));
+    d_shexp_mid_f32_.alloc(kMaxT * 512 * sizeof(float));
+    d_shexp_mid_q8_.alloc(kMaxT * (512 / 32) * sizeof(BlockQ8_1));
+    d_shexp_out_.alloc(kMaxT * 2048 * sizeof(float));
+    d_moe_act_q8_.alloc(kMaxT * 8 * (512 / 32) * sizeof(BlockQ8_1));
+    d_exp_ptrs_.alloc(3 * kMaxT * 8 * sizeof(void *));
+
+    d_logits_.alloc((size_t)kMaxT * cfg.n_vocab * sizeof(float));
+    d_argmax_id_.alloc(kMaxT * sizeof(int32_t));
+
+    // 6. Query live VramGuard remaining budget for Trunk MoE Experts + GPU MoE LRU Cache!
+    const size_t rem_bytes = VramGuard::safe_budget_bytes(opts_.vram_margin_mib, 0);
+    const size_t rem_mib   = rem_bytes >> 20;
+    const size_t moe_layer_bytes =
+        gguf_.require_tensor("blk.0.ffn_gate_exps.weight").nbytes +
+        gguf_.require_tensor("blk.0.ffn_up_exps.weight").nbytes +
+        gguf_.require_tensor("blk.0.ffn_down_exps.weight").nbytes; // 436,207,616 B = 416.0 MiB
+    const size_t moe_layer_mib = (moe_layer_bytes + (1ULL << 20) - 1) >> 20;
+
+    int n_res = 0;
+    if (opts_.force_resident_moe >= 0) {
+        n_res = std::min(n_trunk, opts_.force_resident_moe);
+    } else if (rem_mib >= (size_t)n_trunk * moe_layer_mib) {
+        n_res = n_trunk;
+    } else {
+        // Reserve >= 2048 MiB for GPU MoE LRU cache so non-resident layers hit VRAM 85-90%+!
+        const size_t min_cache_mib = 2048;
+        if (rem_mib > min_cache_mib) {
+            n_res = std::min(n_trunk, (int)((rem_mib - min_cache_mib) / moe_layer_mib));
+        }
+    }
+
+    for (int il = 0; il < n_trunk; ++il) {
+        auto & L = layers_[il];
+        if (il < n_res) {
+            L.moe_resident = true;
+            upload_tensor(blk_name(il, "ffn_gate_exps.weight"), L.ffn_gate_exps_gpu, &L.moe_gate_type);
+            upload_tensor(blk_name(il, "ffn_up_exps.weight"),   L.ffn_up_exps_gpu);
+            upload_tensor(blk_name(il, "ffn_down_exps.weight"), L.ffn_down_exps_gpu, &L.moe_down_type);
+        } else {
+            L.moe_resident = false;
+            L.moe_gate_type = gguf_.require_tensor(blk_name(il, "ffn_gate_exps.weight")).type;
+            L.moe_down_type = gguf_.require_tensor(blk_name(il, "ffn_down_exps.weight")).type;
+            load_tensor_pinned(blk_name(il, "ffn_gate_exps.weight"), L.ffn_gate_exps_host);
+            load_tensor_pinned(blk_name(il, "ffn_up_exps.weight"),   L.ffn_up_exps_host);
+            load_tensor_pinned(blk_name(il, "ffn_down_exps.weight"), L.ffn_down_exps_host);
+        }
+    }
+
+    // Allocate GPU MoE LRU Cache using remaining safe VRAM!
+    int cache_slots = 0;
+    if (n_res < n_trunk) {
+        const size_t post_rem = VramGuard::safe_budget_bytes(opts_.vram_margin_mib, 0);
+        const size_t slot_bytes = (size_t)512 * (2048 / 256) * sizeof(BlockIQ4_XS) * 2
+                                + (size_t)2048 * (512 / 256) * sizeof(BlockQ4_K); // 1,703,936 B
+        const int max_needed_slots = (n_trunk - n_res) * (int)cfg.n_expert;
+        cache_slots = std::min(max_needed_slots, (int)(post_rem / slot_bytes));
+        cache_slots = std::max(cache_slots, 32); // minimum 32 slots for T=4*8
+        moe_cache_.init(cache_slots);
+    }
+
+    reset_kv_and_state();
+
+    const auto vs = VramGuard::query(0);
+    stats_.n_resident_moe_layers = n_res;
+    stats_.n_cached_moe_layers   = n_trunk - n_res;
+    stats_.moe_cache_slots       = cache_slots;
+    stats_.sysfs_vram_used_mib   = vs.sysfs_used_mib;
+    stats_.vram_allocated_mib    = vs.total_mib - vs.hip_free_mib;
+
+    std::printf(
+        "[Qwen4Engine] Loaded: ctx=%d kv=%s mtp=%s ic_head=%s | resident_moe=%d/%d cached_moe=%d (cache=%d slots = %.0f MiB) | sysfs_vram=%zu/%zu MiB\n",
+        opts_.max_ctx,
+        opts_.kv_type == KvQuantType::Q4_0 ? "Q4_0" : "Q8_0",
+        has_mtp ? "ON" : "OFF",
+        (has_mtp && opts_.use_ic_draft_head) ? "32K" : "248K",
+        n_res, n_trunk, n_trunk - n_res, cache_slots,
+        (double)cache_slots * 1.625,
+        vs.sysfs_used_mib, vs.total_mib);
+}
+
+void Qwen4Engine::reset_kv_and_state() {
+    pos_ = 0;
+    mtp_pos_ = 0;
+    token_history_.clear();
+    stats_.moe_cache_hits = 0;
+    stats_.moe_cache_misses = 0;
+
+    for (auto & s : gdn_states_) {
+        if (s.conv_state.ptr) HIP_CHECK(hipMemsetAsync(s.conv_state.ptr, 0, s.conv_state.bytes, stream_));
+        if (s.ssm_state.ptr)  HIP_CHECK(hipMemsetAsync(s.ssm_state.ptr,  0, s.ssm_state.bytes,  stream_));
+    }
+    if (d_ple_conv_hist_.ptr) {
+        HIP_CHECK(hipMemsetAsync(d_ple_conv_hist_.ptr, 0, d_ple_conv_hist_.bytes, stream_));
+    }
+    for (auto & q : qsa_caches_) {
+        if (q.k_raw_ring.ptr) HIP_CHECK(hipMemsetAsync(q.k_raw_ring.ptr, 0, q.k_raw_ring.bytes, stream_));
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+}
+
+void Qwen4Engine::set_synthetic_context_len(int ctx_len) {
+    if (ctx_len < 0 || ctx_len >= opts_.max_ctx - 1024) {
+        throw std::runtime_error("set_synthetic_context_len out of range");
+    }
+    // Zero-init KV and pooled keys up to ctx_len so QSA indexer & sparse FA scan full ctx_len!
+    for (auto & q : qsa_caches_) {
+        if (q.k_cache.ptr)  HIP_CHECK(hipMemsetAsync(q.k_cache.ptr,  0, q.k_cache.bytes,  stream_));
+        if (q.v_cache.ptr)  HIP_CHECK(hipMemsetAsync(q.v_cache.ptr,  0, q.v_cache.bytes,  stream_));
+        if (q.k_pooled.ptr) HIP_CHECK(hipMemsetAsync(q.k_pooled.ptr, 0, q.k_pooled.bytes, stream_));
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    pos_ = ctx_len;
+    mtp_pos_ = ctx_len;
+    token_history_.assign(ctx_len, (int32_t)gguf_.ple().eos_token_id);
+}
+
+void Qwen4Engine::restore_recurrent_snapshot(int snap_idx) {
+    // Zero-replay O(1) D2D restore of GDN + PLE state from token index `snap_idx` (0..2) -> ~85 us total!
+    for (size_t il = 0; il < gdn_states_.size(); ++il) {
+        auto & gs = gdn_states_[il];
+        if (gs.ssm_state.ptr && gs.ssm_snaps.ptr) {
+            HIP_CHECK(hipMemcpyAsync(
+                gs.conv_state.ptr,
+                gs.conv_snaps.as<float>() + (size_t)snap_idx * 3 * 8192,
+                gs.conv_state.bytes, hipMemcpyDeviceToDevice, stream_));
+            HIP_CHECK(hipMemcpyAsync(
+                gs.ssm_state.ptr,
+                gs.ssm_snaps.as<float>() + (size_t)snap_idx * 32 * 128 * 128,
+                gs.ssm_state.bytes, hipMemcpyDeviceToDevice, stream_));
+        }
+    }
+    if (d_ple_conv_snaps_.ptr) {
+        HIP_CHECK(hipMemcpyAsync(
+            d_ple_conv_hist_.ptr,
+            d_ple_conv_snaps_.as<float>() + (size_t)snap_idx * 9 * 8192,
+            d_ple_conv_hist_.bytes, hipMemcpyDeviceToDevice, stream_));
+    }
+}
+
+// ============================================================================
+// CPU Embedding & PLE N-Gram Hash Gather (Zero VRAM!)
+// ============================================================================
+
+void Qwen4Engine::gather_token_embd_cpu(const int32_t * tokens, int T, float * dst) {
+    const int H = (int)gguf_.config().n_embd; // 2048
+    const int nb = H / 256;
+    for (int t = 0; t < T; ++t) {
+        const int32_t tok = tokens[t];
+        dequant_q5_k_row_host(h_tok_embd_ + (size_t)tok * nb, dst + (size_t)t * H, H);
+    }
+}
+
+void Qwen4Engine::gather_ple_embd_cpu(const int32_t * tokens, int T, int pos0, float * dst) {
+    if (!h_ple_embd_) return;
+    const auto & ple = gguf_.ple();
+    const int n_gram   = (int)ple.ngram_size;       // 3
+    const int n_heads  = (int)ple.n_heads;          // 16
+    const int per_gram = (int)ple.heads_per_ngram;  // 8
+    const int head_dim = (int)ple.head_dim;         // 128
+    const int nb_head  = head_dim / 32;             // 4 BlockIQ4_NL
+    const int64_t eos  = (int64_t)ple.eos_token_id; // 248044
+
+    for (int i = 0; i < T; ++i) {
+        int64_t ctx[8];
+        ctx[0] = tokens[i];
+        bool cut = false;
+        for (int s = 1; s < n_gram; ++s) {
+            int64_t pred = -1;
+            if (!cut) {
+                if (i - s >= 0) {
+                    pred = tokens[i - s];
+                } else {
+                    const int hist_idx = pos0 + i - s;
+                    if (hist_idx >= 0 && hist_idx < (int)token_history_.size()) {
+                        pred = token_history_[hist_idx];
+                    }
+                }
+            }
+            cut = cut || pred < 0 || pred == eos;
+            ctx[s] = cut ? eos : pred;
+        }
+
+        float * out_tok = dst + (size_t)i * (n_heads * head_dim);
+        for (int n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t)ctx[0] * ple.layer_multipliers[0];
+            for (int j = 1; j < n; ++j) {
+                mixed ^= (uint64_t)ctx[j] * ple.layer_multipliers[j];
+            }
+            const int base = (n - 2) * per_gram;
+            for (int g = 0; g < per_gram; ++g) {
+                const int h_i = base + g;
+                const uint32_t row = (uint32_t)(mixed % ple.head_vocab_sizes[h_i] + ple.head_offsets[h_i]);
+                dequant_iq4_nl_row_host(h_ple_embd_ + (size_t)row * nb_head,
+                                        out_tok + h_i * head_dim, head_dim);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Forward Building Blocks
+// ============================================================================
+
+void Qwen4Engine::run_hc_mix(
+    const float * d_res_hc,
+    const DeviceBuffer & w_norm, const DeviceBuffer & w_down, GgmlType down_type,
+    const DeviceBuffer & w_up, GgmlType up_type,
+    bool has_inject, int T)
+{
+    const auto & cfg = gguf_.config();
+    const int H  = (int)cfg.n_embd;      // 2048
+    const int C  = (int)cfg.hc_count;    // 4
+    const int HC = H * C;                // 8192
+    const int LR = (int)cfg.hc_lowrank;  // 256
+    const int M_down = has_inject ? (LR + C) : LR;
+
+    // 1. Grouped RMSNorm over 4 streams -> xn_f32 [T, 8192] & xn_q8 [T, 256]
+    launch_rmsnorm_q8_1(d_res_hc, w_norm.as<float>(),
+                        d_hc_xn_f32_.as<float>(), d_hc_xn_q8_.as<BlockQ8_1>(),
+                        H, C, T, cfg.rms_norm_eps, H, stream_);
+
+    // 2. lo_inject = (W_down @ xn_q8) * (1 / 4)
+    launch_gemv_auto(down_type, w_down.ptr, d_hc_xn_q8_.as<BlockQ8_1>(),
+                     d_hc_lo_inj_.as<float>(), M_down, HC, T, 0.25f, stream_);
+
+    // 3. gate = W_up @ silu(lo)
+    if (up_type == GgmlType::Q6_K) {
+        launch_gemv_q6_k_shortk256(w_up.as<BlockQ6_K>(), d_hc_lo_inj_.as<float>(),
+                                   d_hc_gate_.as<float>(), HC, T, M_down, true, stream_);
+    } else {
+        launch_quantize_q8_1(d_hc_lo_inj_.as<float>(), d_hc_lo_q8_.as<BlockQ8_1>(),
+                             LR, T, stream_, M_down, true);
+        launch_gemv_auto(up_type, w_up.ptr, d_hc_lo_q8_.as<BlockQ8_1>(),
+                         d_hc_gate_.as<float>(), HC, LR, T, 1.0f, stream_);
+    }
+
+    // 4. mixed = 0.25 * sum_c xn[c] * sigmoid(gate[c]) -> d_cur_f32_ & d_cur_q8_
+    launch_hc_pre_gated(d_hc_xn_f32_.as<float>(), d_hc_gate_.as<float>(),
+                        d_cur_f32_.as<float>(), d_cur_q8_.as<BlockQ8_1>(),
+                        H, C, T, stream_);
+}
+
+void Qwen4Engine::run_cached_moe(int il, int T, bool router_already_copied) {
+    const auto & L = layers_[il];
+    const int n_used = (int)gguf_.config().n_expert_used; // 8
+    const int total_slots = T * n_used;
+
+    if (router_already_copied) {
+        // Wait ONLY on the router D2H event (GPU is simultaneously busy executing Shared Expert on stream_!)
+        HIP_CHECK(hipEventSynchronize(ev_router_));
+    } else {
+        HIP_CHECK(hipMemcpyAsync(h_router_ids_pin_.ptr, d_router_ids_.ptr,
+                                 (size_t)total_slots * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+    }
+
+    const int32_t * ids = h_router_ids_pin_.as<int32_t>();
+    void ** h_ptrs = h_exp_ptrs_pin_.as<void *>();
+    void ** h_g = h_ptrs + 0 * kMaxT * 8;
+    void ** h_u = h_ptrs + 1 * kMaxT * 8;
+    void ** h_d = h_ptrs + 2 * kMaxT * 8;
+
+    const auto * host_g_base = L.ffn_gate_exps_host.as<uint8_t>();
+    const auto * host_u_base = L.ffn_up_exps_host.as<uint8_t>();
+    const auto * host_d_base = L.ffn_down_exps_host.as<uint8_t>();
+    auto * cache_g_base = moe_cache_.d_gate_pool.as<uint8_t>();
+    auto * cache_u_base = moe_cache_.d_up_pool.as<uint8_t>();
+    auto * cache_d_base = moe_cache_.d_down_pool.as<uint8_t>();
+
+    bool any_dma = false;
+    for (int s = 0; s < total_slots; ++s) {
+        const int exp_id = ids[s];
+        bool hit = false;
+        const int cslot = moe_cache_.find_or_evict(il, exp_id, hit);
+        uint8_t * dst_g = cache_g_base + (size_t)cslot * moe_cache_.gate_exp_bytes;
+        uint8_t * dst_u = cache_u_base + (size_t)cslot * moe_cache_.up_exp_bytes;
+        uint8_t * dst_d = cache_d_base + (size_t)cslot * moe_cache_.down_exp_bytes;
+        if (hit) {
+            stats_.moe_cache_hits++;
+        } else {
+            stats_.moe_cache_misses++;
+            any_dma = true;
+            // Overlap PCIe Gen4 DMA on dma_stream_ with Shared Expert compute on stream_!
+            HIP_CHECK(hipMemcpyAsync(dst_g, host_g_base + (size_t)exp_id * moe_cache_.gate_exp_bytes,
+                                     moe_cache_.gate_exp_bytes, hipMemcpyHostToDevice, dma_stream_));
+            HIP_CHECK(hipMemcpyAsync(dst_u, host_u_base + (size_t)exp_id * moe_cache_.up_exp_bytes,
+                                     moe_cache_.up_exp_bytes, hipMemcpyHostToDevice, dma_stream_));
+            HIP_CHECK(hipMemcpyAsync(dst_d, host_d_base + (size_t)exp_id * moe_cache_.down_exp_bytes,
+                                     moe_cache_.down_exp_bytes, hipMemcpyHostToDevice, dma_stream_));
+        }
+        h_g[s] = dst_g;
+        h_u[s] = dst_u;
+        h_d[s] = dst_d;
+    }
+
+    HIP_CHECK(hipMemcpyAsync(d_exp_ptrs_.ptr, h_exp_ptrs_pin_.ptr,
+                             3 * kMaxT * 8 * sizeof(void *), hipMemcpyHostToDevice, dma_stream_));
+    HIP_CHECK(hipEventRecord(ev_dma_, dma_stream_));
+    HIP_CHECK(hipStreamWaitEvent(stream_, ev_dma_, 0));
+    (void)any_dma;
+
+    const auto * d_g = d_exp_ptrs_.as<const BlockIQ4_XS *>() + 0 * kMaxT * 8;
+    const auto * d_u = d_exp_ptrs_.as<const BlockIQ4_XS *>() + 1 * kMaxT * 8;
+    const auto * d_d = d_exp_ptrs_.as<const BlockQ4_K *>()   + 2 * kMaxT * 8;
+
+    launch_moe_iq4_xs_swiglu_q8_ptrs(d_g, d_u, d_cur_q8_.as<BlockQ8_1>(),
+                                     d_moe_act_q8_.as<BlockQ8_1>(), 512, 2048, n_used, T, stream_);
+    launch_moe_q4_k_down_reduce_ptrs(d_d, d_moe_act_q8_.as<BlockQ8_1>(),
+                                     d_router_ews_.as<float>(), d_shexp_out_.as<float>(),
+                                     d_branch_out_.as<float>(), 2048, 512, n_used, T, stream_);
+}
+
+void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
+                            const int32_t * d_pos0, bool save_snaps) {
+    const auto & cfg = gguf_.config();
+    const auto & L   = layers_[il];
+    const int H = (int)cfg.n_embd;      // 2048
+    const int C = (int)cfg.hc_count;    // 4
+    const int LR = (int)cfg.hc_lowrank; // 256
+    const int top_k_blocks = (int)(cfg.idx_top_k / 4); // 512
+
+    // 0. Layer-1 PLE N-gram Engram injection (BEFORE hc_attn_mix!)
+    if (L.is_ple) {
+        launch_gemv_bf16(L.ple_key.as<uint16_t>(),   d_ple_emb_.as<float>(), d_ple_key_.as<float>(), 8192, H, T, stream_);
+        launch_gemv_bf16(L.ple_value.as<uint16_t>(), d_ple_emb_.as<float>(), d_ple_val_.as<float>(), H,    H, T, stream_);
+        launch_ple_inject(d_ple_key_.as<float>(), d_ple_val_.as<float>(),
+                          L.ple_norm_key.as<float>(), L.ple_norm_query.as<float>(), L.ple_norm_conv.as<float>(),
+                          L.ple_conv1d.as<uint16_t>(), d_ple_conv_hist_.as<float>(), d_res_hc_.as<float>(),
+                          T, cfg.rms_norm_eps, stream_,
+                          (save_snaps && T > 1) ? d_ple_conv_snaps_.as<float>() : nullptr);
+    }
+
+    // 1. Attention HC Pre-Mix
+    run_hc_mix(d_res_hc_.as<float>(),
+               L.hc_attn_norm, L.hc_attn_down_inject, L.hc_down_type,
+               L.hc_attn_up, L.hc_up_type, true, T);
+
+    // 2. Token Mixer: GDN (30 layers) or QSA + Lightning Indexer (10 trunk + blk.40)
+    if (L.is_recurrent) {
+        launch_gemv_q5_k(L.attn_qkv_gate.as<BlockQ5_K>(), d_cur_q8_.as<BlockQ8_1>(),
+                         d_qkvz_.as<float>(), 12288, H, T, 1.0f, stream_);
+        launch_gemv_q8_0(L.ssm_beta_alpha.as<BlockQ8_0>(), d_cur_q8_.as<BlockQ8_1>(),
+                         d_ba_.as<float>(), 64, H, T, 1.0f, stream_);
+        launch_gdn_conv1d_silu_l2(d_qkvz_.as<float>(), gdn_states_[il].conv_state.as<float>(),
+                                  L.ssm_conv1d.as<float>(), d_qkv_conv_.as<float>(), T, cfg.rms_norm_eps, stream_,
+                                  (save_snaps && T > 1) ? gdn_states_[il].conv_snaps.as<float>() : nullptr);
+        launch_gdn_delta_step_norm_gate(d_qkv_conv_.as<float>(), d_qkvz_.as<float>(), d_ba_.as<float>(),
+                                        L.ssm_dt.as<float>(), L.ssm_a.as<float>(), L.ssm_norm.as<float>(),
+                                        gdn_states_[il].ssm_state.as<float>(), d_attn_out_q8_.as<BlockQ8_1>(),
+                                        T, cfg.rms_norm_eps, stream_,
+                                        (save_snaps && T > 1) ? gdn_states_[il].ssm_snaps.as<float>() : nullptr);
+        launch_gemv_q8_0(L.ssm_out.as<BlockQ8_0>(), d_attn_out_q8_.as<BlockQ8_1>(),
+                         d_branch_out_.as<float>(), H, 4096, T, 1.0f, stream_);
+    } else {
+        auto & qc = qsa_caches_[il];
+        launch_gemv_bf16(L.idx_k_proj.as<uint16_t>(), d_cur_f32_.as<float>(), d_idx_k_.as<float>(), 128, H, T, stream_);
+        launch_gemv_bf16(L.idx_q_proj.as<uint16_t>(), d_cur_f32_.as<float>(), d_idx_q_.as<float>(), 512, H, T, stream_);
+        launch_qsa_indexer_update_and_select(
+            d_idx_k_.as<float>(), d_idx_q_.as<float>(),
+            L.idx_k_norm.as<float>(), L.idx_q_norm.as<float>(),
+            qc.k_raw_ring.as<uint16_t>(), qc.k_pooled.as<uint16_t>(),
+            d_idx_scores_.as<float>(), d_idx_sel_.as<int32_t>(),
+            pos0, T, top_k_blocks, cfg.rope_freq_base, cfg.rms_norm_eps, stream_,
+            d_pos0, d_pos0 ? opts_.max_ctx : 0);
+
+        launch_gemv_auto(L.attn_type, L.attn_q.ptr, d_cur_q8_.as<BlockQ8_1>(), d_q_full_.as<float>(), 8192, H, T, 1.0f, stream_);
+        launch_gemv_auto(L.attn_type, L.attn_k.ptr, d_cur_q8_.as<BlockQ8_1>(), d_k_in_.as<float>(),   512,  H, T, 1.0f, stream_);
+        launch_gemv_auto(L.attn_type, L.attn_v.ptr, d_cur_q8_.as<BlockQ8_1>(), d_v_in_.as<float>(),   512,  H, T, 1.0f, stream_);
+
+        launch_qsa_qkv_prep_store(
+            d_q_full_.as<float>(), d_k_in_.as<float>(), d_v_in_.as<float>(),
+            L.attn_q_norm.as<float>(), L.attn_k_norm.as<float>(),
+            d_q_rot_.as<float>(), d_q_gate_.as<float>(),
+            qc.k_cache.ptr, qc.v_cache.ptr, opts_.kv_type,
+            pos0, T, opts_.max_ctx, cfg.rope_freq_base, cfg.rms_norm_eps, stream_, d_pos0);
+
+        launch_qsa_sparse_flash_attn_gate_q8(
+            d_q_rot_.as<float>(), d_q_gate_.as<float>(),
+            qc.k_cache.ptr, qc.v_cache.ptr, opts_.kv_type,
+            d_idx_sel_.as<int32_t>(), d_attn_out_q8_.as<BlockQ8_1>(),
+            pos0, T, opts_.max_ctx, top_k_blocks, stream_, d_pos0);
+
+        launch_gemv_auto(L.attn_type, L.attn_output.ptr, d_attn_out_q8_.as<BlockQ8_1>(),
+                         d_branch_out_.as<float>(), H, 4096, T, 1.0f, stream_);
+    }
+
+    // 3. Attention HC Post-Combine
+    launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                           d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
+
+    // 4. FFN HC Pre-Mix
+    run_hc_mix(d_res_hc_.as<float>(),
+               L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_down_type,
+               L.hc_ffn_up, L.hc_up_type, true, T);
+
+    // 5. Launch MoE Router FIRST so non-resident layers overlap router D2H + LRU + PCIe DMA with Shared Expert!
+    launch_moe_router_topk8(L.ffn_gate_inp.as<float>(), d_cur_f32_.as<float>(),
+                            d_router_logits_.as<float>(), d_router_ids_.as<int32_t>(),
+                            d_router_ews_.as<float>(), H, (int)cfg.n_expert, T, stream_);
+    if (!L.moe_resident) {
+        HIP_CHECK(hipMemcpyAsync(h_router_ids_pin_.ptr, d_router_ids_.ptr,
+                                 (size_t)T * cfg.n_expert_used * sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipEventRecord(ev_router_, stream_));
+    }
+
+    // 6. Shared Expert (runs on GPU while CPU does LRU lookup & PCIe DMA on dma_stream_!)
+    if (L.shexp_type == GgmlType::Q8_0) {
+        launch_gemv_q8_0_swiglu(L.ffn_gate_shexp.as<BlockQ8_0>(), L.ffn_up_shexp.as<BlockQ8_0>(),
+                                d_cur_q8_.as<BlockQ8_1>(), d_shexp_mid_f32_.as<float>(),
+                                d_shexp_mid_q8_.as<BlockQ8_1>(), 512, H, T, stream_);
+    } else {
+        launch_gemv_q5_k_swiglu(L.ffn_gate_shexp.as<BlockQ5_K>(), L.ffn_up_shexp.as<BlockQ5_K>(),
+                                d_cur_q8_.as<BlockQ8_1>(), d_shexp_mid_f32_.as<float>(),
+                                d_shexp_mid_q8_.as<BlockQ8_1>(), 512, H, T, stream_);
+    }
+    launch_gemv_auto(L.shexp_type, L.ffn_down_shexp.ptr, d_shexp_mid_q8_.as<BlockQ8_1>(),
+                     d_shexp_out_.as<float>(), H, 512, T, 1.0f, stream_);
+    launch_shexp_gate_scale(L.ffn_gate_inp_shexp.as<float>(), d_cur_f32_.as<float>(),
+                            d_shexp_out_.as<float>(), H, T, stream_);
+
+    if (L.moe_resident) {
+        if (L.moe_gate_type == GgmlType::IQ4_XS) {
+            if (T > 1) {
+                launch_moe_iq4_xs_swiglu_q8_dedup(
+                    L.ffn_gate_exps_gpu.as<BlockIQ4_XS>(), L.ffn_up_exps_gpu.as<BlockIQ4_XS>(),
+                    d_cur_q8_.as<BlockQ8_1>(), d_router_ids_.as<int32_t>(),
+                    d_moe_act_q8_.as<BlockQ8_1>(), 512, H, (int)cfg.n_expert_used, T, stream_);
+            } else {
+                launch_moe_iq4_xs_swiglu_q8(
+                    L.ffn_gate_exps_gpu.as<BlockIQ4_XS>(), L.ffn_up_exps_gpu.as<BlockIQ4_XS>(),
+                    d_cur_q8_.as<BlockQ8_1>(), d_router_ids_.as<int32_t>(),
+                    d_moe_act_q8_.as<BlockQ8_1>(), 512, H, (int)cfg.n_expert_used, 1, stream_);
+            }
+            launch_moe_q4_k_down_reduce(
+                L.ffn_down_exps_gpu.as<BlockQ4_K>(), d_moe_act_q8_.as<BlockQ8_1>(),
+                d_router_ids_.as<int32_t>(), d_router_ews_.as<float>(),
+                d_shexp_out_.as<float>(), d_branch_out_.as<float>(),
+                H, 512, (int)cfg.n_expert_used, T, stream_);
+        } else {
+            launch_moe_q5_k_swiglu_q8(
+                L.ffn_gate_exps_gpu.as<BlockQ5_K>(), L.ffn_up_exps_gpu.as<BlockQ5_K>(),
+                d_cur_q8_.as<BlockQ8_1>(), d_router_ids_.as<int32_t>(),
+                d_moe_act_q8_.as<BlockQ8_1>(), 512, H, (int)cfg.n_expert_used, T, stream_);
+            launch_moe_q5_k_down_reduce(
+                L.ffn_down_exps_gpu.as<BlockQ5_K>(), d_moe_act_q8_.as<BlockQ8_1>(),
+                d_router_ids_.as<int32_t>(), d_router_ews_.as<float>(),
+                d_shexp_out_.as<float>(), d_branch_out_.as<float>(),
+                H, 512, (int)cfg.n_expert_used, T, stream_);
+        }
+    } else {
+        run_cached_moe(il, T, true);
+    }
+
+    // 7. FFN HC Post-Combine
+    launch_hc_post_combine(d_res_hc_.as<float>(), d_branch_out_.as<float>(),
+                           d_hc_lo_inj_.as<float>(), LR + C, LR, H, C, T, stream_);
+}
+
+// ============================================================================
+// Public Forward & Generation APIs
+// ============================================================================
+
+void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logits) {
+    if (T < 1 || T > kMaxT) throw std::runtime_error("forward_trunk: T must be 1..4");
+    const auto & cfg = gguf_.config();
+    const int n_trunk = (int)cfg.n_layer_main();
+    const int n_res   = stats_.n_resident_moe_layers;
+    const int H = (int)cfg.n_embd;
+    const int C = (int)cfg.hc_count;
+    const int pos0 = pos_;
+    const bool save_snaps = (T > 1) && (layers_.size() > (size_t)n_trunk);
+
+    auto now_ms = []() {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+
+    // 1. CPU embedding & PLE gather into pinned memory -> race-free H2D
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    double t_c0 = profile_enabled_ ? now_ms() : 0.0;
+    gather_token_embd_cpu(tokens, T, h_emb_pin_.as<float>());
+    gather_ple_embd_cpu(tokens, T, pos0, h_ple_pin_.as<float>());
+
+    HIP_CHECK(hipMemcpyAsync(d_emb_.ptr, h_emb_pin_.ptr, (size_t)T * H * sizeof(float), hipMemcpyHostToDevice, stream_));
+    if (h_ple_embd_) {
+        HIP_CHECK(hipMemcpyAsync(d_ple_emb_.ptr, h_ple_pin_.ptr, (size_t)T * H * sizeof(float), hipMemcpyHostToDevice, stream_));
+    }
+    if (profile_enabled_) prof_.cpu_gather_ms += now_ms() - t_c0;
+
+    // 2. Run ALL resident trunk layers (blk.0 .. n_res-1) via captured hipGraph OR eager dispatch!
+    double t_r0 = profile_enabled_ ? now_ms() : 0.0;
+    if (use_hip_graph_ && n_res > 0) {
+        HIP_CHECK(hipMemcpyAsync(d_pos0_.ptr, &pos0, sizeof(int32_t), hipMemcpyHostToDevice, stream_));
+        if (!resident_graph_ready_[T]) {
+            HIP_CHECK(hipStreamSynchronize(stream_));
+            hipGraph_t g = nullptr;
+            HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal));
+            launch_hc_init(d_emb_.as<float>(), d_res_hc_.as<float>(), H, C, T, stream_);
+            for (int il = 0; il < n_res; ++il) {
+                run_layer(il, 0, T, false, d_pos0_.as<int32_t>(), save_snaps);
+            }
+            HIP_CHECK(hipStreamEndCapture(stream_, &g));
+            HIP_CHECK(hipGraphInstantiate(&resident_graphs_[T], g, nullptr, nullptr, 0));
+            HIP_CHECK(hipGraphDestroy(g));
+            resident_graph_ready_[T] = true;
+        }
+        HIP_CHECK(hipGraphLaunch(resident_graphs_[T], stream_));
+    } else {
+        launch_hc_init(d_emb_.as<float>(), d_res_hc_.as<float>(), H, C, T, stream_);
+        for (int il = 0; il < n_res; ++il) {
+            run_layer(il, pos0, T, false, nullptr, save_snaps);
+        }
+    }
+    if (profile_enabled_) {
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        prof_.resident_ms += now_ms() - t_r0;
+    }
+
+    // 3. Run remaining cached MoE layers (blk.n_res .. 39)
+    double t_m0 = profile_enabled_ ? now_ms() : 0.0;
+    for (int il = n_res; il < n_trunk; ++il) {
+        run_layer(il, pos0, T, false, nullptr, save_snaps);
+    }
+    if (profile_enabled_) {
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        prof_.cached_ms += now_ms() - t_m0;
+    }
+
+    // 4. Save trunk residual for MTP head before final mixer
+    HIP_CHECK(hipMemcpyAsync(d_h_nextn_.ptr, d_res_hc_.ptr, (size_t)T * 8192 * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_));
+
+    // 5. Final Head Mixer (output_hc_norm/down/up) + Full 248K LM Head
+    if (compute_logits) {
+        double t_h0 = profile_enabled_ ? now_ms() : 0.0;
+        run_hc_mix(d_res_hc_.as<float>(),
+                   d_out_hc_norm_, d_out_hc_down_, GgmlType::Q8_0,
+                   d_out_hc_up_, GgmlType::Q8_0, false, T);
+        launch_gemv_q6_k(d_output_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(),
+                         d_logits_.as<float>(), (int)cfg.n_vocab, H, T, 1.0f, stream_);
+        if (profile_enabled_) {
+            HIP_CHECK(hipStreamSynchronize(stream_));
+            prof_.head_ms += now_ms() - t_h0;
+        }
+    }
+    if (profile_enabled_) prof_.trunk_calls++;
+
+    pos_ += T;
+    for (int t = 0; t < T; ++t) token_history_.push_back(tokens[t]);
+}
+
+void Qwen4Engine::prefill(const std::vector<int32_t> & prompt_tokens) {
+    const int N = (int)prompt_tokens.size();
+    const bool has_mtp = (layers_.size() > gguf_.config().n_layer_main());
+    int off = 0;
+    while (off < N) {
+        const int chunk = std::min(kMaxT, N - off);
+        const bool is_last = (off + chunk == N);
+        const int pos0 = pos_;
+        forward_trunk(prompt_tokens.data() + off, chunk, is_last);
+
+        // Keep blk.40 MTP KV cache warm with the FULL prompt history!
+        // Pair (h_{p-1}, x_p) at contiguous MTP cell (p - 1) for every p >= 1!
+        if (has_mtp) {
+            for (int t = 0; t < chunk; ++t) {
+                const int p = pos0 + t;
+                if (p >= 1) {
+                    const float * h_prev = (t == 0)
+                        ? d_prefill_h_prev_.as<float>()
+                        : (d_h_nextn_.as<float>() + (size_t)(t - 1) * 8192);
+                    (void)run_mtp_draft_step(prompt_tokens[off + t], h_prev, p - 1, nullptr, false);
+                }
+            }
+            // Carry over last hidden state of this chunk for next chunk (or first generated token!)
+            HIP_CHECK(hipMemcpyAsync(d_prefill_h_prev_.ptr,
+                                     d_h_nextn_.as<float>() + (size_t)(chunk - 1) * 8192,
+                                     8192 * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+        }
+        off += chunk;
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+}
+
+void Qwen4Engine::get_logits(std::vector<float> & out, int tok_idx) const {
+    const size_t V = gguf_.config().n_vocab;
+    out.resize(V);
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    HIP_CHECK(hipMemcpy(out.data(), d_logits_.as<float>() + (size_t)tok_idx * V,
+                        V * sizeof(float), hipMemcpyDeviceToHost));
+}
+
+int32_t Qwen4Engine::argmax_trunk(int tok_idx) {
+    const int V = (int)gguf_.config().n_vocab;
+    launch_argmax_f32(d_logits_.as<float>() + (size_t)tok_idx * V,
+                      d_argmax_id_.as<int32_t>(), nullptr, V, stream_);
+    HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr, sizeof(int32_t),
+                             hipMemcpyDeviceToHost, stream_));
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    return h_argmax_pin_.as<int32_t>()[0];
+}
+
+int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp,
+                                        float * d_h_out, bool compute_logits) {
+    const auto & cfg = gguf_.config();
+    const int il = (int)cfg.n_layer_main(); // 40
+    const int H  = (int)cfg.n_embd;         // 2048
+    const int C  = (int)cfg.hc_count;       // 4
+
+    // 1. Gather embedding for `token` on CPU -> race-free H2D
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    gather_token_embd_cpu(&token, 1, h_emb_pin_.as<float>());
+    HIP_CHECK(hipMemcpyAsync(d_emb_.ptr, h_emb_pin_.ptr, H * sizeof(float), hipMemcpyHostToDevice, stream_));
+
+    // Check if we can run the captured blk.40 hipGraph (A->B = slot 0, B->A = slot 1)!
+    int gslot = -1;
+    if (use_hip_graph_ && compute_logits) {
+        if (d_h_in == d_h_mtp_a_.as<float>() && d_h_out == d_h_mtp_b_.as<float>()) gslot = 0;
+        else if (d_h_in == d_h_mtp_b_.as<float>() && d_h_out == d_h_mtp_a_.as<float>()) gslot = 1;
+    }
+
+    auto emit_mtp_body = [&](const int32_t * d_pos_ptr) {
+        launch_rmsnorm_q8_1(d_emb_.as<float>(), mtp_w_.enorm.as<float>(),
+                            d_mtp_enorm_.as<float>(), nullptr, H, 1, 1, cfg.rms_norm_eps, 0, stream_);
+        launch_rmsnorm_q8_1(d_h_in, mtp_w_.hnorm.as<float>(),
+                            d_mtp_hnorm_.as<float>(), nullptr, H, C, 1, cfg.rms_norm_eps, H, stream_);
+        launch_mtp_eh_concat_q8(d_mtp_enorm_.as<float>(), d_mtp_hnorm_.as<float>(),
+                                d_mtp_eh_q8_.as<BlockQ8_1>(), H, C, 1, stream_);
+        launch_gemv_q5_k(mtp_w_.eh_proj.as<BlockQ5_K>(), d_mtp_eh_q8_.as<BlockQ8_1>(),
+                         d_res_hc_.as<float>(), H, 2 * H, C, 1.0f, stream_);
+        run_layer(il, pos_mtp, 1, true, d_pos_ptr, false);
+        if (d_h_out) {
+            HIP_CHECK(hipMemcpyAsync(d_h_out, d_res_hc_.ptr, 8192 * sizeof(float),
+                                     hipMemcpyDeviceToDevice, stream_));
+        }
+        if (compute_logits) {
+            run_hc_mix(d_res_hc_.as<float>(),
+                       mtp_w_.hc_head_norm, mtp_w_.hc_head_down, GgmlType::Q5_K,
+                       mtp_w_.hc_head_up, GgmlType::Q5_K, false, 1);
+            const bool use_ic = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
+            const int V = use_ic ? std::min((int)cfg.n_vocab, opts_.draft_vocab_size) : (int)cfg.n_vocab;
+            const BlockQ6_K * w_head = use_ic ? d_draft_head_w_.as<BlockQ6_K>() : d_output_w_.as<BlockQ6_K>();
+            launch_gemv_q6_k(w_head, d_cur_q8_.as<BlockQ8_1>(), d_logits_.as<float>(), V, H, 1, 1.0f, stream_);
+            launch_argmax_f32(d_logits_.as<float>(), d_argmax_id_.as<int32_t>(), nullptr, V, stream_);
+        }
+    };
+
+    if (gslot >= 0) {
+        HIP_CHECK(hipMemcpyAsync(d_pos0_mtp_.ptr, &pos_mtp, sizeof(int32_t), hipMemcpyHostToDevice, stream_));
+        if (!mtp_graph_ready_[gslot]) {
+            HIP_CHECK(hipStreamSynchronize(stream_));
+            hipGraph_t g = nullptr;
+            HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal));
+            emit_mtp_body(d_pos0_mtp_.as<int32_t>());
+            HIP_CHECK(hipStreamEndCapture(stream_, &g));
+            HIP_CHECK(hipGraphInstantiate(&mtp_graphs_[gslot], g, nullptr, nullptr, 0));
+            HIP_CHECK(hipGraphDestroy(g));
+            mtp_graph_ready_[gslot] = true;
+        }
+        HIP_CHECK(hipGraphLaunch(mtp_graphs_[gslot], stream_));
+    } else {
+        emit_mtp_body(nullptr);
+        if (!compute_logits) return 0;
+    }
+
+    HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr, sizeof(int32_t),
+                             hipMemcpyDeviceToHost, stream_));
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    return h_argmax_pin_.as<int32_t>()[0];
+}
+
+std::vector<int32_t> Qwen4Engine::generate_greedy_t1(int32_t first_token, int n_tokens, double & out_ms) {
+    std::vector<int32_t> out;
+    out.reserve(n_tokens);
+    int32_t cur = first_token;
+
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n_tokens; ++i) {
+        out.push_back(cur);
+        if (i + 1 == n_tokens) break;
+        forward_trunk(&cur, 1, true);
+        cur = argmax_trunk(0);
+    }
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    auto t1 = std::chrono::steady_clock::now();
+    out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return out;
+}
+
+std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
+    int32_t first_token, int n_tokens, int n_draft, MtpStats & out_stats)
+{
+    if (layers_.size() <= gguf_.config().n_layer_main()) {
+        throw std::runtime_error("generate_greedy_mtp called but MTP blk.40 is not loaded");
+    }
+    n_draft = std::max(1, std::min(3, n_draft));
+    out_stats = {};
+
+    std::vector<int32_t> out;
+    out.reserve(n_tokens);
+    out.push_back(first_token);
+    if (n_tokens <= 1) return out;
+
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    auto t0 = std::chrono::steady_clock::now();
+
+    // Update blk.40 KV cell (pos_-1) with (h_{pos-1}, first_token) if prefill happened!
+    if (pos_ >= 1) {
+        (void)run_mtp_draft_step(first_token, d_prefill_h_prev_.as<float>(), pos_ - 1, nullptr, false);
+    }
+
+    // Seed trunk with first_token -> produces cur_tok & trunk hidden state d_h_nextn_[0]
+    forward_trunk(&first_token, 1, true);
+    int32_t cur_tok = argmax_trunk(0);
+    HIP_CHECK(hipMemcpyAsync(d_h_mtp_a_.ptr, d_h_nextn_.ptr, 8192 * sizeof(float),
+                             hipMemcpyDeviceToDevice, stream_));
+    out.push_back(cur_tok);
+    out_stats.total_tokens = 1;
+
+    int32_t verify_buf[4];
+    int32_t target_argmax[4];
+
+    while ((int)out.size() < n_tokens) {
+        const int rem = n_tokens - (int)out.size();
+        const int k_draft = std::min(n_draft, rem);
+
+        // 1. Draft `k_draft` tokens using blk.40 + 32K Infinity-Cache Head!
+        //    At trunk pos = pos_, MTP cell (pos_ - 1) pairs (h_{pos_-1}, cur_tok)!
+        verify_buf[0] = cur_tok;
+        float * h_in  = d_h_mtp_a_.as<float>();
+        float * h_out = d_h_mtp_b_.as<float>();
+        const int d_pos0 = pos_ - 1;
+
+        for (int d = 0; d < k_draft; ++d) {
+            auto td0 = std::chrono::steady_clock::now();
+            int32_t next_d = run_mtp_draft_step(verify_buf[d], h_in, d_pos0 + d, h_out, true);
+            if (profile_enabled_) {
+                prof_.mtp_draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                prof_.mtp_calls++;
+            }
+            verify_buf[d + 1] = next_d;
+            std::swap(h_in, h_out);
+        }
+        out_stats.draft_proposed += k_draft;
+
+        // 2. Single batched trunk verify pass (T = k_draft + 1) WITH per-token GDN+PLE snapshots!
+        const int T = k_draft + 1;
+        const int saved_pos = pos_;
+        const size_t saved_hist = token_history_.size();
+        forward_trunk(verify_buf, T, true);
+        out_stats.verify_calls++;
+
+        // Argmax all T logit rows on GPU and copy T ints to host in one shot!
+        const int V = (int)gguf_.config().n_vocab;
+        for (int t = 0; t < T; ++t) {
+            launch_argmax_f32(d_logits_.as<float>() + (size_t)t * V,
+                              d_argmax_id_.as<int32_t>() + t, nullptr, V, stream_);
+        }
+        HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr,
+                                 (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        std::memcpy(target_argmax, h_argmax_pin_.ptr, (size_t)T * sizeof(int32_t));
+
+        // 3. Exact greedy acceptance check (100% lossless!)
+        int n_acc = 0;
+        while (n_acc < k_draft && target_argmax[n_acc] == verify_buf[n_acc + 1]) {
+            out_stats.acc_by_slot[n_acc]++;
+            n_acc++;
+        }
+        out_stats.draft_accepted += n_acc;
+
+        for (int a = 0; a < n_acc && (int)out.size() < n_tokens; ++a) {
+            out.push_back(verify_buf[a + 1]);
+            out_stats.total_tokens++;
+        }
+        cur_tok = target_argmax[n_acc];
+        if ((int)out.size() < n_tokens) {
+            out.push_back(cur_tok);
+            out_stats.total_tokens++;
+        }
+
+        // 4. Save trunk hidden state at index `n_acc` (corresponding to last committed token!)
+        HIP_CHECK(hipMemcpyAsync(d_h_mtp_a_.ptr, d_h_nextn_.as<float>() + (size_t)n_acc * 8192,
+                                 8192 * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+
+        // 5. ZERO-REPLAY O(1) rollback when n_acc < k_draft (~85 us D2D snapshot restore instead of 14 ms replay!)
+        if (n_acc < k_draft) {
+            restore_recurrent_snapshot(n_acc);
+            pos_ = saved_pos + n_acc + 1;
+            token_history_.resize(saved_hist + n_acc + 1);
+        }
+    }
+
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    auto t1 = std::chrono::steady_clock::now();
+    out_stats.decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return out;
+}
+
+} // namespace qwen4

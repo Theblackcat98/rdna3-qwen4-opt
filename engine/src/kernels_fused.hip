@@ -165,58 +165,81 @@ void kernel_router_logits(
     }
 }
 
-__global__ __launch_bounds__(256)
+// Warp-parallel Softmax + Top-8 over 256 experts (1 Wave32 = 8 experts/lane -> ~3 us instead of 28 us!)
+__global__ __launch_bounds__(32)
 void kernel_router_softmax_topk8(
     const float * __restrict__ logits_in,
     int32_t * __restrict__ out_ids,
     float * __restrict__ out_weights,
     int n_expert)
 {
-    __shared__ float s_logits[256];
-    const int tok = blockIdx.x;
-    const int tid = threadIdx.x;
+    const int tok  = blockIdx.x;
+    const int lane = threadIdx.x; // 0..31
     const float * lt = logits_in + (size_t)tok * n_expert;
 
-    s_logits[tid] = (tid < n_expert) ? lt[tid] : -1e30f;
-    __syncthreads();
-
-    if (tid < 32) {
-        float lmax = -1e30f;
-        for (int i = tid; i < n_expert; i += 32) lmax = fmaxf(lmax, s_logits[i]);
-        lmax = warp_max32(lmax);
-
-        float lsum = 0.0f;
-        for (int i = tid; i < n_expert; i += 32) {
-            const float p = __expf(s_logits[i] - lmax);
-            s_logits[i] = p;
-            lsum += p;
-        }
-        lsum = warp_sum32(lsum);
-        const float inv_sum = 1.0f / lsum;
-        for (int i = tid; i < n_expert; i += 32) s_logits[i] *= inv_sum;
+    // Each lane holds 8 contiguous experts (32 * 8 = 256) in registers!
+    float v[8];
+    float lmax = -1e30f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = lane * 8 + i;
+        v[i] = (idx < n_expert) ? lt[idx] : -1e30f;
+        lmax = fmaxf(lmax, v[i]);
     }
-    __syncthreads();
+    lmax = warp_max32(lmax);
 
-    if (tid == 0) {
-        int32_t top_id[8];
-        float   top_w[8];
-        float   w_sum = 0.0f;
-        for (int k = 0; k < 8; ++k) {
-            int best_i = 0;
-            float best_v = -1.0f;
-            for (int i = 0; i < n_expert; ++i) {
-                if (s_logits[i] > best_v) { best_v = s_logits[i]; best_i = i; }
+    float lsum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = lane * 8 + i;
+        v[i] = (idx < n_expert) ? __expf(v[i] - lmax) : 0.0f;
+        lsum += v[i];
+    }
+    lsum = warp_sum32(lsum);
+    const float inv_sum = 1.0f / lsum;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= inv_sum;
+
+    // 8 rounds of warp-parallel argmax (only 8 iterations x 5 shuffles = 40 instructions total!)
+    int32_t top_id[8];
+    float   top_w[8];
+    float   w_sum = 0.0f;
+
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        float best_v = -1.0f;
+        int   best_i = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (v[i] > best_v) {
+                best_v = v[i];
+                best_i = lane * 8 + i;
             }
-            top_id[k] = best_i;
-            top_w[k]  = best_v;
-            w_sum    += best_v;
-            s_logits[best_i] = -2.0f;
         }
+        // Warp-wide argmax across 32 lanes
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_v, off, 32);
+            const int   oi = __shfl_xor(best_i, off, 32);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        top_id[k] = best_i;
+        top_w[k]  = best_v;
+        w_sum    += best_v;
+
+        // Mask out winning expert in its owning lane
+        if ((best_i >> 3) == lane) {
+            v[best_i & 7] = -2.0f;
+        }
+    }
+
+    if (lane < 8) {
         const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.125f;
-        for (int k = 0; k < 8; ++k) {
-            out_ids[tok * 8 + k]     = top_id[k];
-            out_weights[tok * 8 + k] = top_w[k] * inv_w;
-        }
+        out_ids[tok * 8 + lane]     = top_id[lane];
+        out_weights[tok * 8 + lane] = top_w[lane] * inv_w;
     }
 }
 
@@ -472,7 +495,7 @@ void launch_moe_router_topk8(
     dim3 g1((n_expert + 7) / 8, T), b1(128);
     hipLaunchKernelGGL(kernel_router_logits, g1, b1, 0, stream,
                        w_router, x, logits_scratch, K, n_expert);
-    dim3 g2(T), b2(256);
+    dim3 g2(T), b2(32);
     hipLaunchKernelGGL(kernel_router_softmax_topk8, g2, b2, 0, stream,
                        logits_scratch, out_ids, out_weights, n_expert);
 }
