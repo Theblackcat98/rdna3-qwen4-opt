@@ -6,7 +6,9 @@
 #include "qwen4/vram_guard.hpp"
 
 #include <hip/hip_runtime.h>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -53,6 +55,27 @@ struct MtpStats {
     double   decode_ms         = 0.0;
 };
 
+struct SamplingParams {
+    float    temp             = 1.0f;  // <= 0.0f = exact greedy
+    float    top_p            = 0.95f;
+    int      top_k            = 20;
+    float    min_p            = 0.0f;
+    float    presence_penalty = 0.0f;
+    float    repeat_penalty   = 1.0f;
+    uint64_t seed             = 0;     // 0 = random_device
+};
+
+struct GenerateResult {
+    std::vector<int32_t> tokens;
+    int         n_prompt_total   = 0;
+    int         n_prompt_reused  = 0;
+    int         n_gen            = 0;
+    double      prefill_ms       = 0.0;
+    double      decode_ms        = 0.0;
+    MtpStats    mtp;
+    std::string finish_reason    = "stop"; // "stop" | "length"
+};
+
 // Complete bespoke C++20/HIP RDNA3 (gfx1100) inference engine for Qwen4-35B-A3B.
 class Qwen4Engine {
 public:
@@ -85,6 +108,17 @@ public:
     // Generate `n_tokens` greedily with NextN MTP speculative decoding (n_draft = 1..3).
     // 100% lossless exact greedy equivalence to T=1!
     std::vector<int32_t> generate_greedy_mtp(int32_t first_token, int n_tokens, int n_draft, MtpStats & out_stats);
+
+    // Full streaming generation with multi-turn prefix KV reuse, greedy or lossless stochastic MTP sampling,
+    // stop-token checking, and cancellation. `on_token(tok)` returns false to stop generation early (e.g. stop string or disconnect).
+    GenerateResult generate_stream(
+        const std::vector<int32_t> & prompt_tokens,
+        int max_tokens,
+        int n_draft,
+        const SamplingParams & sp,
+        const std::vector<int32_t> & stop_tokens,
+        const std::function<bool(int32_t)> & on_token,
+        const std::atomic<bool> * cancel_flag = nullptr);
 
     // Enable/disable hipGraph capture for the resident trunk layers (T=1..4)
     void set_use_hip_graph(bool enable);
@@ -337,9 +371,19 @@ private:
     DeviceBuffer d_moe_act_q8_;    // [kMaxT * 8, 16] BlockQ8_1
     DeviceBuffer d_exp_ptrs_;      // 3 * [kMaxT * 8] void*
 
-    // Output logits & argmax
+    // Output logits, argmax & stochastic candidate filter buffers
+    static constexpr int kMaxCands = 4096;
     DeviceBuffer d_logits_;        // [kMaxT, 248320] F32
     DeviceBuffer d_argmax_id_;     // [kMaxT] int32_t
+    DeviceBuffer d_max_val_;       // [kMaxT] float
+    DeviceBuffer d_cands_;         // [kMaxT, kMaxCands] LogitCandidate
+    DeviceBuffer d_cand_cnts_;     // [kMaxT] uint32_t
+    PinnedBuffer h_max_val_pin_;   // [kMaxT] float
+    PinnedBuffer h_cands_pin_;     // [kMaxT, kMaxCands] LogitCandidate
+    PinnedBuffer h_cand_cnts_pin_; // [kMaxT] uint32_t
+
+    // Helper: prefill a slice of tokens starting at current pos_
+    void prefill_range(const int32_t * tokens, int N);
 
     // Sequence state
     int pos_ = 0;

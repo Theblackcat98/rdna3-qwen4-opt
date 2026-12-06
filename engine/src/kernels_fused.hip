@@ -430,6 +430,70 @@ void kernel_argmax_f32(
     }
 }
 
+__global__ __launch_bounds__(256)
+void kernel_argmax_batch_reset_f32(
+    const float * __restrict__ logits,
+    int32_t * __restrict__ out_ids,
+    float * __restrict__ out_vals,
+    uint32_t * __restrict__ out_counts,
+    int V)
+{
+    __shared__ float   s_val[256];
+    __shared__ int32_t s_idx[256];
+    const int tok = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * row = logits + (size_t)tok * V;
+
+    float best_v = -1e30f;
+    int32_t best_i = 0;
+    for (int i = tid; i < V; i += 256) {
+        const float v = row[i];
+        if (v > best_v) { best_v = v; best_i = i; }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
+            s_val[tid] = s_val[tid + stride];
+            s_idx[tid] = s_idx[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_ids[tok]    = s_idx[0];
+        out_vals[tok]   = s_val[0];
+        out_counts[tok] = 0u;
+    }
+}
+
+__global__ __launch_bounds__(256)
+void kernel_collect_logit_candidates_f32(
+    const float * __restrict__ logits,
+    const float * __restrict__ max_vals,
+    LogitCandidate * __restrict__ out_cands,
+    uint32_t * __restrict__ out_counts,
+    int V, float margin, int max_cands)
+{
+    const int tok = blockIdx.y;
+    const float thresh = max_vals[tok] - margin;
+    const float * row = logits + (size_t)tok * V;
+    LogitCandidate * dst = out_cands + (size_t)tok * max_cands;
+
+    const int start = blockIdx.x * 256 + threadIdx.x;
+    const int step  = gridDim.x * 256;
+    for (int i = start; i < V; i += step) {
+        const float v = row[i];
+        if (v >= thresh) {
+            const uint32_t slot = atomicAdd(&out_counts[tok], 1u);
+            if ((int)slot < max_cands) {
+                dst[slot].id    = i;
+                dst[slot].logit = v;
+            }
+        }
+    }
+}
+
 } // namespace
 
 void launch_quantize_q8_1(
@@ -503,6 +567,16 @@ void launch_moe_router_topk8(
 void launch_argmax_f32(
     const float * logits, int32_t * out_id, float * out_val, int V, hipStream_t stream) {
     hipLaunchKernelGGL(kernel_argmax_f32, dim3(1), dim3(256), 0, stream, logits, out_id, out_val, V);
+}
+
+void launch_logit_candidates_f32(
+    const float * logits, int V, int T, float margin, int max_cands,
+    int32_t * out_argmax, float * out_max_val,
+    LogitCandidate * out_cands, uint32_t * out_counts, hipStream_t stream) {
+    hipLaunchKernelGGL(kernel_argmax_batch_reset_f32, dim3(T), dim3(256), 0, stream,
+                       logits, out_argmax, out_max_val, out_counts, V);
+    hipLaunchKernelGGL(kernel_collect_logit_candidates_f32, dim3(64, T), dim3(256), 0, stream,
+                       logits, out_max_val, out_cands, out_counts, V, margin, max_cands);
 }
 
 } // namespace qwen4

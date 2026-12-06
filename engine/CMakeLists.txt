@@ -14,6 +14,7 @@ find_package(Threads REQUIRED)
 add_library(qwen4_core STATIC
     src/gguf.cpp
     src/vram_guard.cpp
+    src/tokenizer.cpp
 )
 target_include_directories(qwen4_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(qwen4_core PUBLIC hip::host Threads::Threads)
@@ -72,7 +73,20 @@ add_executable(qwen4_hip_bench apps/qwen4_hip_bench.cpp)
 target_link_libraries(qwen4_hip_bench PRIVATE qwen4_engine)
 target_compile_options(qwen4_hip_bench PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 
+add_executable(qwen4_hip_server
+    apps/qwen4_hip_server.cpp
+    third_party/httplib.cpp
+)
+target_include_directories(qwen4_hip_server PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(qwen4_hip_server PRIVATE qwen4_engine Threads::Threads)
+target_compile_options(qwen4_hip_server PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+
+add_executable(test_tokenizer tests/test_tokenizer.cpp)
+target_link_libraries(test_tokenizer PRIVATE qwen4_core)
+target_compile_options(test_tokenizer PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+
 enable_testing()
+add_test(NAME tokenizer_unit COMMAND test_tokenizer)
 add_test(NAME gguf_vram_smoke COMMAND test_gguf_vram)
 add_test(NAME kernels_unit_bench COMMAND test_kernels)
 add_test(NAME attn_gdn_ple_unit COMMAND test_attn_gdn)

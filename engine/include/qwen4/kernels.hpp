@@ -229,4 +229,17 @@ void init_attn_gdn_scratch();
 void launch_argmax_f32(
     const float * logits, int32_t * out_id, float * out_val, int V, hipStream_t stream);
 
+struct LogitCandidate {
+    int32_t id;
+    float   logit;
+};
+
+// Fast GPU logit candidate filter for stochastic sampling (top-k/top-p/min-p/penalties):
+//   Finds max logit for each of T rows, then collects all (id, logit) within `margin` of max
+//   into `out_cands[t * max_cands + ...]` and exact count (possibly > max_cands on overflow) into `out_counts[t]`.
+void launch_logit_candidates_f32(
+    const float * logits, int V, int T, float margin, int max_cands,
+    int32_t * out_argmax, float * out_max_val,
+    LogitCandidate * out_cands, uint32_t * out_counts, hipStream_t stream);
+
 } // namespace qwen4

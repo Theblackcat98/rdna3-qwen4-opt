@@ -137,3 +137,12 @@ Running the initial `qwen4-35b-a3b` launcher crashed the entire Linux GNOME Wayl
 - **`256K Q4_0` `MTP-2` (`synth_ctx=0`)**: **`144.50 t/s` code / `136.39 t/s` prose** (`T=1`: **`92.4–94.1 t/s`**) — beats patched `llama.cpp` Vulkan 256K by **`+26.8%` code / `+48.2%` prose**!
 - **`256K Q4_0` `MTP-2` (`synth_ctx=250,000` FULL 250K Populated KV!)**: **`116.66 t/s` code / `112.84 t/s` ChatML / `95.13 t/s` prose** (`T=1`: `75.7–77.3 t/s`), with full 62.5K-block indexing + 2,048-token sparse attention adding only `+3.1 ms/verify`.
 - **`256K Q8_0` `MTP-2`**: **`127.45 / 102.17 t/s`** (`synth_ctx=0`) and **`106.17 / 99.26 t/s`** (`synth_ctx=250,000` FULL 250K!).
+
+### Milestone 4 — Production OpenAI HTTP/SSE Server (`qwen4_hip_server`)
+- Built a standalone zero-external-dependency OpenAI-compatible HTTP/SSE server (`engine/apps/qwen4_hip_server.cpp`) with:
+  - **Exact GGUF BPE Tokenizer** (`engine/src/tokenizer.cpp`): 100% token-ID match vs `llama-tokenize` on ChatML, Python, contractions, digits, emojis, and CJK (`51 ms` load time) + streaming UTF-8 byte buffer (`Utf8StreamBuffer`).
+  - **Lossless Greedy & Stochastic MTP Rejection Sampling** (`launch_logit_candidates_f32` + Leviathan rejection sampling in `Qwen4Engine::generate_stream`) supporting `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`, stop-string holdback, and multi-turn prefix KV reuse.
+  - **Full OpenAI API**: `/v1/chat/completions` (streaming SSE & sync, splitting `<think>...</think>` into `reasoning_content` + `content`), `/v1/completions`, `/v1/models`, `/health`, `/metrics`, `/tokenize`, `/detokenize`.
+  - **Live Verified**: `145.3 t/s` greedy code, `104.1 t/s` streaming SSE stochastic Thinking Mode (`temp=1.0, top_p=0.95, top_k=20`), `0` leaked VRAM (`850 MiB` idle on exit).
+  - **Root Launchers Updated**: `qwen4-35b-a3b.sh` (64K) and `qwen4-35b-a3b-256k.sh` (256K) now launch `qwen4_hip_server` by default (with `--vulkan` flag falling back to patched `llama-server` for BF16 vision `--mmproj`).
+- **Next Optimization Roadmap (TODO)**: See [docs/TODO-150tps-256k.md](file:///home/nick/Documents/Models/rdna3-qwen4-opt/docs/TODO-150tps-256k.md) for the exact 4-item plan to push populated 256K past `150+ t/s` (and Wave 3 options for `250+ t/s`).

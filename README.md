@@ -23,25 +23,41 @@ RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-
 - **Zero desktop crashes** across 100+ runs on a single display-attached RX 7900 XT (`VramGuard` enforces `>= 1.5–1.77 GiB` live physical free VRAM via `sysfs`).
 - **100% verified**: `test_gguf_vram`, `test_kernels`, `test_attn_gdn`, and `test_parity` (100% exact greedy token parity `T=1` vs `MTP-3`) ALL PASS; `llama.cpp` `test-backend-ops` **640/640 PASS**.
 
-## Building & Running the Bespoke HIP Engine (`engine/`)
+## Building & Running the Bespoke HIP Engine & OpenAI Server (`engine/`)
 
 ```bash
 cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release
 cmake --build engine/build -j "$(nproc)"
 
 # Unit tests & end-to-end T=1 vs MTP parity check
+./engine/build/test_tokenizer
 ./engine/build/test_gguf_vram
 ./engine/build/test_kernels
 ./engine/build/test_attn_gdn
 ./engine/build/test_parity
 
-# 64K Q4_0 MTP-2 benchmark (152.7 t/s code, 142.0 t/s prose, 1.77 GiB VRAM free)
-./engine/build/qwen4_hip_bench --ctx 65536 --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
+# OpenAI-compatible HTTP/SSE server (64K Q4_0 MTP-2, port 8080, 1.77 GiB VRAM free)
+./engine/build/qwen4_hip_server \
+  -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --alias qwen4-35b-a3b -c 65536 --kv q4_0 --mtp 2 --draft-vocab 49152 \
+  --vram-margin 1792 --reasoning on --reasoning-preserve --host 0.0.0.0 --port 8080
 
-# 256K Q4_0 MTP-2 (empty ctx: 144.5 / 136.4 t/s; full 250K populated KV: 116.7 t/s!)
-./engine/build/qwen4_hip_bench --ctx 262144 --synth-ctx 0      --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
+# 256K long-context OpenAI server (144.5 t/s empty, 116.7 t/s at FULL 250K populated KV!)
+./engine/build/qwen4_hip_server \
+  -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --alias qwen4-35b-a3b-256k -c 262144 --kv q4_0 --mtp 2 --draft-vocab 49152 \
+  --vram-margin 1792 --reasoning on --reasoning-preserve --host 0.0.0.0 --port 8080
+
+# Raw throughput benchmarks (64K & 256K empty / 250K populated)
+./engine/build/qwen4_hip_bench --ctx 65536  --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
 ./engine/build/qwen4_hip_bench --ctx 262144 --synth-ctx 250000 --kv q4_0 --mtp 2 --draft-vocab 49152 --graph 1 --workload all
 ```
+
+### `qwen4_hip_server` Features
+- **OpenAI API**: `GET /health`, `GET /v1/models`, `GET /metrics`, `POST /v1/chat/completions` (SSE `stream: true` & sync), `POST /v1/completions`, `POST /tokenize`, `POST /detokenize`.
+- **Zero-dependency GGUF BPE Tokenizer**: 100% token-for-token parity with `llama-tokenize` (`qwen4` pre-tokenizer, `ignore_merges=true`, anti-injection control-token isolation, streaming UTF-8 multi-byte buffer).
+- **Lossless Greedy & Stochastic MTP Sampling**: GPU `launch_logit_candidates_f32` fast filter (`~18 µs`) + exact Leviathan speculative rejection sampling (`temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `repeat_penalty`, `seed`).
+- **Qwen4 Thinking Mode**: Splits `<think>...</think>` into `reasoning_content` + `content` (toggleable via `--reasoning on|off`, `reasoning_effort`, or `chat_template_kwargs.enable_thinking`), plus multi-turn prefix KV reuse and live `VramGuard`.
 
 ## Patch Series (Base: `llama.cpp` `e339c7d3`)
 
@@ -80,8 +96,9 @@ cmake --build build-vulkan --target llama-server test-backend-ops -j "$(nproc)"
   --jinja --reasoning-preserve --cache-prompt --metrics --slots
 ```
 
-## Reports & Benchmarks
-- [Complete Engineering Journey (Crash Forensics → Phases 0–3 → Phase 4 Bespoke HIP Engine)](docs/journey.md)
+## Reports, Benchmarks & Roadmap
+- [Complete Engineering Journey (Crash Forensics → Phases 0–3 → Phase 4 Bespoke HIP Engine & Server)](docs/journey.md)
+- [TODO Roadmap: 150+ t/s @ Populated 256K & 250+ t/s Paths](docs/TODO-150tps-256k.md)
 - [Phase 4 Bespoke C++20/HIP RDNA3 Engine Report](results/phase4-hip-engine-report.md)
 - [Phase 0 Baseline & Profiling Report](results/phase0-report.md)
 - [Phase 1 & 2 Optimization Report](results/phase1-2-report.md)

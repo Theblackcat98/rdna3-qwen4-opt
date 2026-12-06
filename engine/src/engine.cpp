@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 
 namespace qwen4 {
@@ -421,6 +422,12 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
 
     d_logits_.alloc((size_t)kMaxT * cfg.n_vocab * sizeof(float));
     d_argmax_id_.alloc(kMaxT * sizeof(int32_t));
+    d_max_val_.alloc(kMaxT * sizeof(float));
+    d_cands_.alloc((size_t)kMaxT * kMaxCands * sizeof(LogitCandidate));
+    d_cand_cnts_.alloc(kMaxT * sizeof(uint32_t));
+    h_max_val_pin_.alloc(kMaxT * sizeof(float));
+    h_cands_pin_.alloc((size_t)kMaxT * kMaxCands * sizeof(LogitCandidate));
+    h_cand_cnts_pin_.alloc(kMaxT * sizeof(uint32_t));
 
     // 6. Query live VramGuard remaining budget for Trunk MoE Experts + GPU MoE LRU Cache!
     const size_t rem_bytes = VramGuard::safe_budget_bytes(opts_.vram_margin_mib, 0);
@@ -1048,15 +1055,14 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
     for (int t = 0; t < T; ++t) token_history_.push_back(tokens[t]);
 }
 
-void Qwen4Engine::prefill(const std::vector<int32_t> & prompt_tokens) {
-    const int N = (int)prompt_tokens.size();
+void Qwen4Engine::prefill_range(const int32_t * tokens, int N) {
     const bool has_mtp = (layers_.size() > gguf_.config().n_layer_main());
     int off = 0;
     while (off < N) {
         const int chunk = std::min(kMaxT, N - off);
         const bool is_last = (off + chunk == N);
         const int pos0 = pos_;
-        forward_trunk(prompt_tokens.data() + off, chunk, is_last);
+        forward_trunk(tokens + off, chunk, is_last);
 
         // Keep blk.40 MTP KV cache warm with the FULL prompt history!
         // Pair (h_{p-1}, x_p) at contiguous MTP cell (p - 1) for every p >= 1!
@@ -1067,7 +1073,7 @@ void Qwen4Engine::prefill(const std::vector<int32_t> & prompt_tokens) {
                     const float * h_prev = (t == 0)
                         ? d_prefill_h_prev_.as<float>()
                         : (d_h_nextn_.as<float>() + (size_t)(t - 1) * 8192);
-                    (void)run_mtp_draft_step(prompt_tokens[off + t], h_prev, p - 1, nullptr, false);
+                    (void)run_mtp_draft_step(tokens[off + t], h_prev, p - 1, nullptr, false);
                 }
             }
             // Carry over last hidden state of this chunk for next chunk (or first generated token!)
@@ -1078,6 +1084,10 @@ void Qwen4Engine::prefill(const std::vector<int32_t> & prompt_tokens) {
         off += chunk;
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
+}
+
+void Qwen4Engine::prefill(const std::vector<int32_t> & prompt_tokens) {
+    prefill_range(prompt_tokens.data(), (int)prompt_tokens.size());
 }
 
 void Qwen4Engine::get_logits(std::vector<float> & out, int tok_idx) const {
@@ -1294,6 +1304,448 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
     auto t1 = std::chrono::steady_clock::now();
     out_stats.decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return out;
+}
+
+namespace {
+
+struct SparseDist {
+    std::vector<std::pair<int32_t, float>> probs; // sorted by prob descending, sums to 1.0
+
+    float prob_of(int32_t id) const {
+        for (const auto & kv : probs) {
+            if (kv.first == id) return kv.second;
+        }
+        return 0.0f;
+    }
+
+    int32_t sample(std::mt19937_64 & rng) const {
+        if (probs.empty()) return 0;
+        if (probs.size() == 1) return probs[0].first;
+        std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+        float r = ud(rng);
+        float cum = 0.0f;
+        for (const auto & kv : probs) {
+            cum += kv.second;
+            if (r <= cum) return kv.first;
+        }
+        return probs.back().first;
+    }
+};
+
+SparseDist build_dist_from_cands(
+    std::vector<LogitCandidate> & cands,
+    const SamplingParams & sp,
+    const std::vector<uint8_t> & seen_mask)
+{
+    SparseDist out;
+    if (cands.empty()) return out;
+
+    const bool has_rep  = (sp.repeat_penalty != 1.0f);
+    const bool has_pres = (sp.presence_penalty != 0.0f);
+    if (has_rep || has_pres) {
+        for (auto & c : cands) {
+            if ((size_t)c.id < seen_mask.size() && seen_mask[c.id]) {
+                if (has_rep) {
+                    c.logit = (c.logit > 0.0f) ? (c.logit / sp.repeat_penalty) : (c.logit * sp.repeat_penalty);
+                }
+                if (has_pres) {
+                    c.logit -= sp.presence_penalty;
+                }
+            }
+        }
+    }
+
+    // Greedy after penalties
+    if (sp.temp <= 0.0f) {
+        auto best = std::max_element(cands.begin(), cands.end(),
+                                     [](const auto & a, const auto & b) { return a.logit < b.logit; });
+        out.probs.emplace_back(best->id, 1.0f);
+        return out;
+    }
+
+    // Top-K partial sort
+    size_t k = cands.size();
+    if (sp.top_k > 0 && (size_t)sp.top_k < k) {
+        k = (size_t)sp.top_k;
+        std::partial_sort(cands.begin(), cands.begin() + k, cands.end(),
+                          [](const auto & a, const auto & b) { return a.logit > b.logit; });
+        cands.resize(k);
+    } else {
+        std::sort(cands.begin(), cands.end(),
+                  [](const auto & a, const auto & b) { return a.logit > b.logit; });
+    }
+
+    const float inv_t = 1.0f / sp.temp;
+    const float max_l = cands[0].logit;
+    double sum = 0.0;
+    out.probs.resize(cands.size());
+    for (size_t i = 0; i < cands.size(); ++i) {
+        float p = std::exp((cands[i].logit - max_l) * inv_t);
+        out.probs[i] = {cands[i].id, p};
+        sum += p;
+    }
+    if (sum <= 0.0) {
+        out.probs.assign(1, {cands[0].id, 1.0f});
+        return out;
+    }
+    const float inv_sum = (float)(1.0 / sum);
+    for (auto & kv : out.probs) kv.second *= inv_sum;
+
+    // Min-P filter
+    if (sp.min_p > 0.0f && out.probs.size() > 1) {
+        const float cutoff = sp.min_p * out.probs[0].second;
+        size_t keep = 1;
+        while (keep < out.probs.size() && out.probs[keep].second >= cutoff) ++keep;
+        out.probs.resize(keep);
+    }
+
+    // Top-P (nucleus) filter
+    if (sp.top_p > 0.0f && sp.top_p < 1.0f && out.probs.size() > 1) {
+        float cum = 0.0f;
+        size_t keep = 0;
+        for (; keep < out.probs.size(); ++keep) {
+            cum += out.probs[keep].second;
+            if (cum >= sp.top_p && keep + 1 >= 1) {
+                ++keep;
+                break;
+            }
+        }
+        out.probs.resize(std::max<size_t>(1, keep));
+    }
+
+    // Renormalize
+    double rsum = 0.0;
+    for (const auto & kv : out.probs) rsum += kv.second;
+    if (rsum > 0.0) {
+        const float inv_r = (float)(1.0 / rsum);
+        for (auto & kv : out.probs) kv.second *= inv_r;
+    }
+    return out;
+}
+
+int32_t sample_residual(const SparseDist & p, const SparseDist & q, std::mt19937_64 & rng) {
+    std::vector<std::pair<int32_t, float>> diff;
+    diff.reserve(p.probs.size());
+    double sum = 0.0;
+    for (const auto & kv : p.probs) {
+        float r = kv.second - q.prob_of(kv.first);
+        if (r > 0.0f) {
+            diff.emplace_back(kv.first, r);
+            sum += r;
+        }
+    }
+    if (sum <= 0.0 || diff.empty()) return p.sample(rng);
+    std::uniform_real_distribution<float> ud(0.0f, (float)sum);
+    float u = ud(rng);
+    float cum = 0.0f;
+    for (const auto & kv : diff) {
+        cum += kv.second;
+        if (u <= cum) return kv.first;
+    }
+    return diff.back().first;
+}
+
+} // namespace
+
+GenerateResult Qwen4Engine::generate_stream(
+    const std::vector<int32_t> & prompt_tokens,
+    int max_tokens,
+    int n_draft,
+    const SamplingParams & sp,
+    const std::vector<int32_t> & stop_tokens,
+    const std::function<bool(int32_t)> & on_token,
+    const std::atomic<bool> * cancel_flag)
+{
+    GenerateResult res;
+    if (prompt_tokens.empty()) return res;
+
+    const auto & cfg = gguf_.config();
+    const int V_full = (int)cfg.n_vocab;
+    const bool has_mtp = (layers_.size() > cfg.n_layer_main());
+    const bool use_ic  = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
+    const int V_draft  = use_ic ? std::min(V_full, opts_.draft_vocab_size) : V_full;
+    const bool pure_greedy = (sp.temp <= 0.0f) && (sp.presence_penalty == 0.0f) && (sp.repeat_penalty == 1.0f);
+
+    if ((int)prompt_tokens.size() >= opts_.max_ctx - 8) {
+        throw std::runtime_error("Prompt length exceeds engine max_ctx");
+    }
+
+    auto is_stop = [&](int32_t id) {
+        for (int32_t s : stop_tokens) if (s == id) return true;
+        return false;
+    };
+    auto is_cancelled = [&]() {
+        return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
+    };
+
+    std::mt19937_64 rng(sp.seed != 0 ? sp.seed : std::random_device{}());
+    std::uniform_real_distribution<float> ud01(0.0f, 1.0f);
+
+    // Track seen tokens for presence/repeat penalties
+    std::vector<uint8_t> seen_mask;
+    const bool need_seen = (sp.presence_penalty != 0.0f || sp.repeat_penalty != 1.0f);
+    if (need_seen) {
+        seen_mask.assign((size_t)V_full, 0);
+        for (int32_t t : prompt_tokens) {
+            if (t >= 0 && t < V_full) seen_mask[t] = 1;
+        }
+    }
+
+    // Helper: extract SparseDist for T rows from d_logits_[0..T-1] using fast GPU candidate filter
+    std::vector<float> host_full_fallback;
+    auto extract_dists = [&](int T_rows, int V_dim, SparseDist * out_dists) {
+        const float margin = std::max(18.0f, 16.0f * std::max(sp.temp, 1.0f) + std::fabs(sp.presence_penalty) + 2.0f);
+        launch_logit_candidates_f32(d_logits_.as<float>(), V_dim, T_rows, margin, kMaxCands,
+                                    d_argmax_id_.as<int32_t>(), d_max_val_.as<float>(),
+                                    d_cands_.as<LogitCandidate>(), d_cand_cnts_.as<uint32_t>(), stream_);
+        HIP_CHECK(hipMemcpyAsync(h_cand_cnts_pin_.ptr, d_cand_cnts_.ptr,
+                                 (size_t)T_rows * sizeof(uint32_t), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        const uint32_t * cnts = h_cand_cnts_pin_.as<uint32_t>();
+
+        std::vector<LogitCandidate> cands;
+        for (int t = 0; t < T_rows; ++t) {
+            if (cnts[t] > 0 && (int)cnts[t] <= kMaxCands) {
+                HIP_CHECK(hipMemcpy(h_cands_pin_.as<LogitCandidate>() + (size_t)t * kMaxCands,
+                                    d_cands_.as<LogitCandidate>() + (size_t)t * kMaxCands,
+                                    (size_t)cnts[t] * sizeof(LogitCandidate), hipMemcpyDeviceToHost));
+                cands.assign(h_cands_pin_.as<LogitCandidate>() + (size_t)t * kMaxCands,
+                             h_cands_pin_.as<LogitCandidate>() + (size_t)t * kMaxCands + cnts[t]);
+            } else {
+                // Rare flat-distribution overflow fallback: read full row
+                host_full_fallback.resize((size_t)V_dim);
+                HIP_CHECK(hipMemcpy(host_full_fallback.data(),
+                                    d_logits_.as<float>() + (size_t)t * V_dim,
+                                    (size_t)V_dim * sizeof(float), hipMemcpyDeviceToHost));
+                cands.resize((size_t)V_dim);
+                for (int i = 0; i < V_dim; ++i) cands[i] = {i, host_full_fallback[i]};
+            }
+            out_dists[t] = build_dist_from_cands(cands, sp, seen_mask);
+        }
+    };
+
+    // 1. Multi-turn prefix KV reuse (exact match on token_history_ with strict extension!)
+    int n_reused = 0;
+    const int P = (int)prompt_tokens.size();
+    if (pos_ > 0 && pos_ == (int)token_history_.size() && P > pos_) {
+        bool match = true;
+        for (int i = 0; i < pos_; ++i) {
+            if (token_history_[i] != prompt_tokens[i]) { match = false; break; }
+        }
+        if (match) n_reused = pos_;
+    }
+
+    auto tp0 = std::chrono::steady_clock::now();
+    if (n_reused == 0) {
+        reset_kv_and_state();
+    }
+    const int n_to_prefill = P - n_reused;
+    prefill_range(prompt_tokens.data() + n_reused, n_to_prefill);
+    auto tp1 = std::chrono::steady_clock::now();
+
+    res.n_prompt_total  = P;
+    res.n_prompt_reused = n_reused;
+    res.prefill_ms      = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    if (max_tokens <= 0 || is_cancelled()) return res;
+
+    // Sample first generated token from the last prompt token's logits!
+    auto td0 = std::chrono::steady_clock::now();
+    const int last_chunk_len = ((n_to_prefill - 1) % kMaxT) + 1;
+    const int last_row = last_chunk_len - 1;
+    int32_t cur_tok = 0;
+    if (pure_greedy) {
+        cur_tok = argmax_trunk(last_row);
+    } else {
+        // Run candidate extraction on row `last_row` only
+        SparseDist d0;
+        const float margin = std::max(18.0f, 16.0f * std::max(sp.temp, 1.0f) + std::fabs(sp.presence_penalty) + 2.0f);
+        launch_logit_candidates_f32(d_logits_.as<float>() + (size_t)last_row * V_full, V_full, 1, margin, kMaxCands,
+                                    d_argmax_id_.as<int32_t>(), d_max_val_.as<float>(),
+                                    d_cands_.as<LogitCandidate>(), d_cand_cnts_.as<uint32_t>(), stream_);
+        HIP_CHECK(hipMemcpyAsync(h_cand_cnts_pin_.ptr, d_cand_cnts_.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        const uint32_t cnt = h_cand_cnts_pin_.as<uint32_t>()[0];
+        std::vector<LogitCandidate> cands;
+        if (cnt > 0 && (int)cnt <= kMaxCands) {
+            HIP_CHECK(hipMemcpy(h_cands_pin_.ptr, d_cands_.ptr, (size_t)cnt * sizeof(LogitCandidate), hipMemcpyDeviceToHost));
+            cands.assign(h_cands_pin_.as<LogitCandidate>(), h_cands_pin_.as<LogitCandidate>() + cnt);
+        } else {
+            host_full_fallback.resize((size_t)V_full);
+            HIP_CHECK(hipMemcpy(host_full_fallback.data(), d_logits_.as<float>() + (size_t)last_row * V_full,
+                                (size_t)V_full * sizeof(float), hipMemcpyDeviceToHost));
+            cands.resize((size_t)V_full);
+            for (int i = 0; i < V_full; ++i) cands[i] = {i, host_full_fallback[i]};
+        }
+        d0 = build_dist_from_cands(cands, sp, seen_mask);
+        cur_tok = d0.sample(rng);
+    }
+
+    auto emit_tok = [&](int32_t tok) -> bool {
+        if (is_stop(tok)) {
+            res.finish_reason = "stop";
+            return false;
+        }
+        res.tokens.push_back(tok);
+        res.n_gen++;
+        res.mtp.total_tokens++;
+        if (need_seen && tok >= 0 && tok < V_full) seen_mask[tok] = 1;
+        if (on_token && !on_token(tok)) {
+            res.finish_reason = "stop";
+            return false;
+        }
+        if (res.n_gen >= max_tokens) {
+            res.finish_reason = "length";
+            return false;
+        }
+        return true;
+    };
+
+    if (!emit_tok(cur_tok)) {
+        res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        return res;
+    }
+
+    // Seed d_h_mtp_a_ with h_{pos_ - 1} (already stored in d_prefill_h_prev_ by prefill_range!)
+    if (has_mtp) {
+        HIP_CHECK(hipMemcpyAsync(d_h_mtp_a_.ptr, d_prefill_h_prev_.ptr, 8192 * sizeof(float),
+                                 hipMemcpyDeviceToDevice, stream_));
+    }
+
+    const bool use_mtp = has_mtp && (n_draft > 0);
+    const int max_draft = std::max(0, std::min(3, n_draft));
+
+    int32_t verify_buf[4];
+    int32_t target_argmax[4];
+    SparseDist draft_dists[4];
+    SparseDist target_dists[4];
+
+    while (res.n_gen < max_tokens && !is_cancelled()) {
+        if (pos_ + 4 >= opts_.max_ctx) {
+            res.finish_reason = "length";
+            break;
+        }
+
+        if (!use_mtp) {
+            // Standard T=1 decode
+            forward_trunk(&cur_tok, 1, true);
+            if (has_mtp) {
+                HIP_CHECK(hipMemcpyAsync(d_prefill_h_prev_.ptr, d_h_nextn_.ptr, 8192 * sizeof(float),
+                                         hipMemcpyDeviceToDevice, stream_));
+            }
+            if (pure_greedy) {
+                cur_tok = argmax_trunk(0);
+            } else {
+                extract_dists(1, V_full, target_dists);
+                cur_tok = target_dists[0].sample(rng);
+            }
+            if (!emit_tok(cur_tok)) break;
+            continue;
+        }
+
+        // MTP Speculative Decode (n_draft = 1..3)
+        const int rem_toks = max_tokens - res.n_gen;
+        const int k_draft  = std::min(max_draft, rem_toks);
+
+        verify_buf[0] = cur_tok;
+        float * h_in  = d_h_mtp_a_.as<float>();
+        float * h_out = d_h_mtp_b_.as<float>();
+        const int d_pos0 = pos_ - 1;
+
+        for (int d = 0; d < k_draft; ++d) {
+            int32_t next_d = run_mtp_draft_step(verify_buf[d], h_in, d_pos0 + d, h_out, true);
+            if (!pure_greedy) {
+                extract_dists(1, V_draft, &draft_dists[d]);
+                next_d = draft_dists[d].sample(rng);
+            }
+            verify_buf[d + 1] = next_d;
+            std::swap(h_in, h_out);
+        }
+        res.mtp.draft_proposed += k_draft;
+
+        const int T = k_draft + 1;
+        const int saved_pos  = pos_;
+        const size_t saved_hist = token_history_.size();
+        forward_trunk(verify_buf, T, true);
+        res.mtp.verify_calls++;
+
+        int n_acc = 0;
+        int32_t bonus_tok = 0;
+
+        if (pure_greedy) {
+            for (int t = 0; t < T; ++t) {
+                launch_argmax_f32(d_logits_.as<float>() + (size_t)t * V_full,
+                                  d_argmax_id_.as<int32_t>() + t, nullptr, V_full, stream_);
+            }
+            HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr,
+                                     (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
+            HIP_CHECK(hipStreamSynchronize(stream_));
+            std::memcpy(target_argmax, h_argmax_pin_.ptr, (size_t)T * sizeof(int32_t));
+
+            while (n_acc < k_draft && target_argmax[n_acc] == verify_buf[n_acc + 1]) {
+                res.mtp.acc_by_slot[n_acc]++;
+                n_acc++;
+            }
+            bonus_tok = target_argmax[n_acc];
+        } else {
+            extract_dists(T, V_full, target_dists);
+            bool rejected = false;
+            for (int d = 0; d < k_draft; ++d) {
+                const int32_t cand = verify_buf[d + 1];
+                const float p_val = target_dists[d].prob_of(cand);
+                const float q_val = draft_dists[d].prob_of(cand);
+                if (q_val > 0.0f && ud01(rng) * q_val <= p_val) {
+                    res.mtp.acc_by_slot[n_acc]++;
+                    n_acc++;
+                } else {
+                    bonus_tok = sample_residual(target_dists[d], draft_dists[d], rng);
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                bonus_tok = target_dists[k_draft].sample(rng);
+            }
+        }
+        res.mtp.draft_accepted += n_acc;
+
+        // Emit accepted draft tokens + bonus token one by one (stopping immediately on EOS / stop / cancel!)
+        bool keep_going = true;
+        int committed_idx = n_acc; // index inside [0..T-1] of last trunk-processed token to retain
+        for (int a = 0; a < n_acc; ++a) {
+            if (!emit_tok(verify_buf[a + 1])) {
+                // Stopped at verify_buf[a+1]: retain trunk state up through verify_buf[a] (index a)!
+                committed_idx = a;
+                keep_going = false;
+                break;
+            }
+        }
+        if (keep_going) {
+            cur_tok = bonus_tok;
+            if (!emit_tok(cur_tok)) {
+                keep_going = false;
+            }
+        }
+
+        // Save trunk hidden state at `committed_idx` (and mirror to d_prefill_h_prev_ for next-turn reuse!)
+        HIP_CHECK(hipMemcpyAsync(d_h_mtp_a_.ptr, d_h_nextn_.as<float>() + (size_t)committed_idx * 8192,
+                                 8192 * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+        HIP_CHECK(hipMemcpyAsync(d_prefill_h_prev_.ptr, d_h_mtp_a_.ptr,
+                                 8192 * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+
+        if (committed_idx < k_draft) {
+            restore_recurrent_snapshot(committed_idx);
+            pos_ = saved_pos + committed_idx + 1;
+            token_history_.resize(saved_hist + committed_idx + 1);
+        }
+
+        if (!keep_going) break;
+    }
+
+    HIP_CHECK(hipStreamSynchronize(stream_));
+    res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+    res.mtp.decode_ms = res.decode_ms;
+    return res;
 }
 
 } // namespace qwen4
