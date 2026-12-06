@@ -19,6 +19,17 @@ target_include_directories(qwen4_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
 target_link_libraries(qwen4_core PUBLIC hip::host Threads::Threads)
 target_compile_options(qwen4_core PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
 
+add_library(qwen4_kernels STATIC
+    src/kernels_quant.hip
+    src/kernels_fused.hip
+)
+set_source_files_properties(src/kernels_quant.hip src/kernels_fused.hip PROPERTIES LANGUAGE HIP)
+target_include_directories(qwen4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(qwen4_kernels PUBLIC qwen4_core hip::device)
+target_compile_options(qwen4_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
+)
+
 # Milestone 0 smoke test: real GGUF loader + RX 7900 XT VRAM guard + hipGraph check
 add_executable(test_gguf_vram tests/test_gguf_vram.hip)
 set_source_files_properties(tests/test_gguf_vram.hip PROPERTIES LANGUAGE HIP)
@@ -27,5 +38,14 @@ target_compile_options(test_gguf_vram PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
 )
 
+# Milestone 1 kernel accuracy + RDNA3 bandwidth benchmark suite (on real Qwen4 UD-IQ4_XS weights!)
+add_executable(test_kernels tests/test_kernels.hip)
+set_source_files_properties(tests/test_kernels.hip PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_kernels PRIVATE qwen4_kernels hip::device)
+target_compile_options(test_kernels PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
+)
+
 enable_testing()
 add_test(NAME gguf_vram_smoke COMMAND test_gguf_vram)
+add_test(NAME kernels_unit_bench COMMAND test_kernels)
