@@ -190,7 +190,7 @@ int main() {
         HIP_CHECK(hipMemcpy(d_w.ptr, gguf.tensor_data(ti), ti.nbytes, hipMemcpyHostToDevice));
         const auto * h_w = reinterpret_cast<const qwen4::BlockQ8_0 *>(gguf.tensor_data(ti));
 
-        for (int T : {1, 4}) {
+        for (int T : {1, 4, 64}) {
             auto h_x = make_x(K, T);
             qwen4::DeviceBuffer d_x(h_x.size() * sizeof(float));
             qwen4::DeviceBuffer d_xq8((size_t)T * (K / 32) * sizeof(qwen4::BlockQ8_1));
@@ -227,7 +227,7 @@ int main() {
         HIP_CHECK(hipMemcpy(d_w.ptr, gguf.tensor_data(ti), ti.nbytes, hipMemcpyHostToDevice));
         const auto * h_w = reinterpret_cast<const qwen4::BlockQ5_K *>(gguf.tensor_data(ti));
 
-        for (int T : {1, 4}) {
+        for (int T : {1, 4, 64}) {
             auto h_x = make_x(K, T);
             qwen4::DeviceBuffer d_x(h_x.size() * sizeof(float)), d_xq8((size_t)T * (K / 32) * sizeof(qwen4::BlockQ8_1)), d_y((size_t)T * M * sizeof(float));
             HIP_CHECK(hipMemcpy(d_x.ptr, h_x.data(), d_x.bytes, hipMemcpyHostToDevice));
@@ -261,7 +261,7 @@ int main() {
         HIP_CHECK(hipMemcpy(d_w.ptr, gguf.tensor_data(ti), ti.nbytes, hipMemcpyHostToDevice));
         const auto * h_w = reinterpret_cast<const qwen4::BlockQ6_K *>(gguf.tensor_data(ti));
 
-        for (int T : {1, 4}) {
+        for (int T : {1, 4, 64}) {
             const int stride = 260;
             auto h_x = make_x(stride, T);
             qwen4::DeviceBuffer d_x(h_x.size() * sizeof(float)), d_y((size_t)T * M * sizeof(float));
@@ -433,6 +433,26 @@ int main() {
         const double t1_gb = 8.0 * (double)(tg.nbytes + tu.nbytes + td.nbytes) / 256.0 / 1e9;
         std::printf("%-34s | (T=1 single-token)        | %7.2f us | %6.1f GB/s | INFO\n",
                     "MoE Full FFN (T=1, 8 experts)", us_t1, t1_gb / (us_t1 * 1e-6));
+
+        // Expert-grouped MoE prefill accuracy check (reusing the T=4 CPU reference!)
+        qwen4::DeviceBuffer d_cnt(256 * sizeof(int32_t)), d_off(256 * sizeof(int32_t)), d_gslots(T * n_used * sizeof(int32_t));
+        qwen4::launch_moe_prefill_grouped(
+            d_wg.as<qwen4::BlockIQ4_XS>(), d_wu.as<qwen4::BlockIQ4_XS>(), d_wd.as<qwen4::BlockQ4_K>(),
+            d_xq8.as<qwen4::BlockQ8_1>(), d_ids.as<int32_t>(), d_ews.as<float>(),
+            d_sh.as<float>(), d_act.as<qwen4::BlockQ8_1>(), d_out.as<float>(),
+            d_cnt.as<int32_t>(), d_off.as<int32_t>(), d_gslots.as<int32_t>(),
+            M, K, 256, n_used, T, stream);
+        std::vector<float> got_grp((size_t)T * K);
+        HIP_CHECK(hipMemcpy(got_grp.data(), d_out.ptr, d_out.bytes, hipMemcpyDeviceToHost));
+        double us_grp = bench_us(stream, [&]() {
+            qwen4::launch_moe_prefill_grouped(
+                d_wg.as<qwen4::BlockIQ4_XS>(), d_wu.as<qwen4::BlockIQ4_XS>(), d_wd.as<qwen4::BlockQ4_K>(),
+                d_xq8.as<qwen4::BlockQ8_1>(), d_ids.as<int32_t>(), d_ews.as<float>(),
+                d_sh.as<float>(), d_act.as<qwen4::BlockQ8_1>(), d_out.as<float>(),
+                d_cnt.as<int32_t>(), d_off.as<int32_t>(), d_gslots.as<int32_t>(),
+                M, K, 256, n_used, T, stream);
+        });
+        check("MoE Prefill Grouped (T=4 ref)", ref, got_grp, 0.9980, us_grp, unique_gb);
     }
 
     // 6. Fused RMSNorm + Q8_1 & Fused MoE Router Top-8

@@ -145,6 +145,16 @@ void launch_moe_iq4_xs_swiglu_q8_dedup(
     BlockQ8_1 * act_q8_out,
     int M, int K, int n_used, int T, hipStream_t stream);
 
+// Expert-grouped MoE prefill (T > 4, up to T=256):
+//   Groups all (tok, slot) pairs by expert_id on GPU so each active expert's IQ4_XS Gate+Up
+//   and Q4_K Down weights are read from VRAM ONCE across all tokens routed to it (~8x BW cut!).
+void launch_moe_prefill_grouped(
+    const BlockIQ4_XS * W_gate, const BlockIQ4_XS * W_up, const BlockQ4_K * W_down,
+    const BlockQ8_1 * x_q8, const int32_t * expert_ids, const float * expert_weights,
+    const float * shared_out, BlockQ8_1 * act_q8_tmp, float * out,
+    int32_t * d_exp_counts, int32_t * d_exp_offsets, int32_t * d_grouped_slots,
+    int M_ff, int H, int n_expert, int n_used, int T, hipStream_t stream);
+
 // Generic MoE pointer-table kernels for GPU-cached (non-resident) MoE layers:
 //   exp_ptrs[slot] points directly to the expert's weights in VRAM cache OR pinned host memory!
 void launch_moe_iq4_xs_swiglu_q8_ptrs(

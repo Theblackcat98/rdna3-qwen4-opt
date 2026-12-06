@@ -20,6 +20,7 @@ RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-
 | **Phase 4 Bespoke HIP Engine `256K Q4_0` MTP2 (`250K` POPULATED!)** | **`116.66`** / — | **`95.13`** / — | **18,695 MiB** | **True 250K KV populated (`112.84 t/s` ChatML)** |
 | **Phase 4 Bespoke HIP Engine `256K Q8_0` MTP2 (`0` / `250K` KV)** | **`127.45`** / **`106.17`** | **`102.17`** / **`99.26`** | **18,707 MiB** | **`+11.8%` vs Vulkan 256K `q8_0`** |
 
+- **Fast RDNA3 WMMA Chunked Prefill (`pp` / TTFT)**: **`1,412.9 t/s`** (`512` tok) / **`1,382.9 t/s`** (`1,024` tok, `0.74 s` TTFT) / **`1,299.9 t/s`** (`4,096` tok) at `64K` and **`1,285.2 / 1,267.7 / 1,204.9 t/s`** at `256K` (`~10–11×` faster than the original `T=4` prefill!) via hardware `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32` dense & expert-grouped MoE kernels, 2-layer double-buffered `dma_stream_` PCIe streaming for non-resident MoE layers, and single-pass batched `blk.40` MTP KV warmup.
 - **Zero desktop crashes** across 100+ runs on a single display-attached RX 7900 XT (`VramGuard` enforces `>= 1.5–1.77 GiB` live physical free VRAM via `sysfs`).
 - **100% verified**: `test_gguf_vram`, `test_kernels`, `test_attn_gdn`, and `test_parity` (100% exact greedy token parity `T=1` vs `MTP-3`) ALL PASS; `llama.cpp` `test-backend-ops` **640/640 PASS**.
 

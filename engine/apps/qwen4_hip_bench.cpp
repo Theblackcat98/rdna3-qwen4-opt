@@ -1,6 +1,7 @@
 #include "qwen4/engine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -20,6 +21,7 @@ int main(int argc, char ** argv) {
     int n_draft   = 3;
     bool use_graph = true;
     bool do_profile = true;
+    bool do_prefill_bench = false;
     std::string workload = "both"; // code | prose | both
 
     for (int i = 1; i < argc; ++i) {
@@ -36,6 +38,7 @@ int main(int argc, char ** argv) {
         else if (a == "--draft-vocab" && i + 1 < argc) opts.draft_vocab_size = std::atoi(argv[++i]);
         else if (a == "--graph" && i + 1 < argc) use_graph = (std::atoi(argv[++i]) != 0);
         else if (a == "--profile" && i + 1 < argc) do_profile = (std::atoi(argv[++i]) != 0);
+        else if (a == "--prefill-bench") do_prefill_bench = true;
         else if (a == "--vram-margin" && i + 1 < argc) opts.vram_margin_mib = (size_t)std::atoi(argv[++i]);
         else if (a == "--workload" && i + 1 < argc) workload = argv[++i];
     }
@@ -57,6 +60,36 @@ int main(int argc, char ** argv) {
         29642, 321, 4479, 889, 13, 248046, 198, 248045, 74455, 198, 248068, 198, 248069, 198
     };
 
+    if (do_prefill_bench) {
+        std::printf("\n=== Prefill (PP / TTFT) Benchmark (ctx=%d, kv=%s) ===\n",
+                    opts.max_ctx, opts.kv_type == qwen4::KvQuantType::Q4_0 ? "Q4_0" : "Q8_0");
+        const int lens[] = {64, 256, 512, 1024, 4096};
+        // Warmup 256 tokens
+        {
+            std::vector<int32_t> wp(256);
+            for (int i = 0; i < 256; ++i) wp[i] = prompt_code[i % prompt_code.size()];
+            engine.reset_kv_and_state();
+            engine.prefill(wp);
+        }
+        for (int L : lens) {
+            if (L + 64 >= opts.max_ctx) continue;
+            std::vector<int32_t> p(L);
+            for (int i = 0; i < L; ++i) p[i] = prompt_code[i % prompt_code.size()];
+            engine.reset_kv_and_state();
+            engine.set_profile(true);
+            auto t0 = std::chrono::steady_clock::now();
+            engine.prefill(p);
+            int32_t first_tok = engine.argmax_trunk(0);
+            auto t1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            const auto & pr = engine.profile();
+            std::printf("  pp=%4d toks: %7.2f ms | %7.1f t/s | res=%.1f ms cached=%.1f ms head=%.1f ms cpu=%.1f ms | tok0=%d\n",
+                        L, ms, (double)L / (ms * 1e-3),
+                        pr.resident_ms, pr.cached_ms, pr.head_ms, pr.cpu_gather_ms, first_tok);
+        }
+        engine.set_profile(false);
+    }
+
     auto run_one = [&](const char * label, const std::vector<int32_t> & prompt) {
         std::printf("\n=== Benchmark: %s (ctx=%d, synth_ctx=%d, kv=%s, graph=%d, ic_head=%d) ===\n",
                     label, opts.max_ctx, synth_ctx,
@@ -67,7 +100,7 @@ int main(int argc, char ** argv) {
         engine.reset_kv_and_state();
         if (synth_ctx > 0) engine.set_synthetic_context_len(synth_ctx);
         engine.prefill(prompt);
-        int32_t first_tok = engine.argmax_trunk(((int)prompt.size() - 1) % 4);
+        int32_t first_tok = engine.argmax_trunk(0);
         double warm_ms = 0;
         (void)engine.generate_greedy_t1(first_tok, 32, warm_ms);
 
@@ -75,7 +108,7 @@ int main(int argc, char ** argv) {
         engine.reset_kv_and_state();
         if (synth_ctx > 0) engine.set_synthetic_context_len(synth_ctx);
         engine.prefill(prompt);
-        first_tok = engine.argmax_trunk(((int)prompt.size() - 1) % 4);
+        first_tok = engine.argmax_trunk(0);
         engine.set_profile(false);
         double t1_ms = 0;
         auto toks_t1 = engine.generate_greedy_t1(first_tok, n_gen, t1_ms);
@@ -90,7 +123,7 @@ int main(int argc, char ** argv) {
             engine.reset_kv_and_state();
             if (synth_ctx > 0) engine.set_synthetic_context_len(synth_ctx);
             engine.prefill(prompt);
-            first_tok = engine.argmax_trunk(((int)prompt.size() - 1) % 4);
+            first_tok = engine.argmax_trunk(0);
             // Warmup hipGraph capture for T=n_draft+1
             qwen4::MtpStats ms_warm;
             (void)engine.generate_greedy_mtp(first_tok, 16, n_draft, ms_warm);
@@ -98,7 +131,7 @@ int main(int argc, char ** argv) {
             engine.reset_kv_and_state();
             if (synth_ctx > 0) engine.set_synthetic_context_len(synth_ctx);
             engine.prefill(prompt);
-            first_tok = engine.argmax_trunk(((int)prompt.size() - 1) % 4);
+            first_tok = engine.argmax_trunk(0);
             engine.set_profile(false);
             qwen4::MtpStats ms;
             auto toks_mtp = engine.generate_greedy_mtp(first_tok, n_gen, n_draft, ms);
@@ -120,7 +153,7 @@ int main(int argc, char ** argv) {
                 engine.reset_kv_and_state();
                 if (synth_ctx > 0) engine.set_synthetic_context_len(synth_ctx);
                 engine.prefill(prompt);
-                first_tok = engine.argmax_trunk(((int)prompt.size() - 1) % 4);
+                first_tok = engine.argmax_trunk(0);
                 engine.set_profile(true);
                 qwen4::MtpStats ms_p;
                 (void)engine.generate_greedy_mtp(first_tok, 64, n_draft, ms_p);

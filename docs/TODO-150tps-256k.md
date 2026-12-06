@@ -46,7 +46,7 @@
 
 - [x] **Native Qwen4 Tool Calling**: Exact GGUF `<tools>` / `<tool_call><function=...><parameter=...>` formatting, tool-result `tool_call_id` reordering, XML/JSON parser with schema type coercion (int/number/bool/array/object), and OpenAI `tool_calls` in both sync & SSE streaming (`finish_reason: "tool_calls"`).
 - [ ] **Multi-turn GDN/PLE prefix checkpoints**: Periodically snapshot recurrent states at turn boundaries into host RAM (`~125 MiB/checkpoint`) so switching or branching conversations never triggers full re-prefill.
-- [ ] **Chunked prefill (`T=8..32` GEMM kernels)**: Upgrade prompt prefill from `T=4` GEMV (`~130 t/s`) to WMMA/tiled GEMM (`1,000+ t/s` prefill for huge 100K–250K prompts!).
+- [x] **Chunked WMMA prefill (`kPrefillT=512`) + Double-Buffered Non-Resident MoE Streaming + Batched `blk.40` MTP**: Upgraded prompt prefill from `T=4` GEMV (`~130 t/s`) to **hardware RDNA3 FP16 WMMA (`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`)** dense & expert-grouped MoE kernels + 2-layer double-buffered PCIe DMA (`1,300–1,413 t/s` @ 64K, `1,205–1,285 t/s` @ 256K — **`~10–11×` faster `pp`/TTFT**!).
 
 ---
 

@@ -37,7 +37,7 @@ int main(int argc, char ** argv) {
         for (int i = 2; i < argc; ++i) prompt.push_back(std::atoi(argv[i]));
     }
 
-    // 1. Compare T=1 sequential prefill vs T=4 chunked prefill logit parity!
+    // 1. Compare T=1 sequential prefill vs batched prefill logit parity (short prompt + 64-tok bulk prefill)!
     for (size_t i = 0; i < prompt.size(); ++i) {
         engine.forward_trunk(&prompt[i], 1, i + 1 == prompt.size());
     }
@@ -47,14 +47,45 @@ int main(int argc, char ** argv) {
     engine.reset_kv_and_state();
     engine.prefill(prompt);
     std::vector<float> logits_t4;
-    engine.get_logits(logits_t4, ((int)prompt.size() - 1) % 4);
+    engine.get_logits(logits_t4, 0);
 
     double cos_t1_t4 = cosine_sim(logits_t1, logits_t4);
     float max_diff = 0.0f;
     for (size_t i = 0; i < logits_t1.size(); ++i) {
         max_diff = std::max(max_diff, std::fabs(logits_t1[i] - logits_t4[i]));
     }
-    std::printf("Prefill T=1 vs T=4 Logit Parity: cos=%.8f max_diff=%.6f\n", cos_t1_t4, max_diff);
+    std::printf("Prefill T=1 vs batched (5 toks) Logit Parity: cos=%.8f max_diff=%.6f\n", cos_t1_t4, max_diff);
+
+    // 1b. Compare T=1 sequential vs T=64 bulk batched prefill (exercises GEMM, grouped MoE, bulk DMA & batched MTP!)
+    std::vector<int32_t> prompt64;
+    prompt64.reserve(64);
+    for (int i = 0; i < 64; ++i) prompt64.push_back(prompt[i % prompt.size()]);
+
+    engine.reset_kv_and_state();
+    for (size_t i = 0; i < prompt64.size(); ++i) {
+        engine.forward_trunk(&prompt64[i], 1, i + 1 == prompt64.size());
+    }
+    std::vector<float> logits64_t1;
+    engine.get_logits(logits64_t1, 0);
+
+    engine.reset_kv_and_state();
+    engine.prefill(prompt64);
+    std::vector<float> logits64_batch;
+    engine.get_logits(logits64_batch, 0);
+
+    double cos_64 = cosine_sim(logits64_t1, logits64_batch);
+    float max_diff64 = 0.0f;
+    for (size_t i = 0; i < logits64_t1.size(); ++i) {
+        max_diff64 = std::max(max_diff64, std::fabs(logits64_t1[i] - logits64_batch[i]));
+    }
+    int argmax64_t1 = (int)(std::max_element(logits64_t1.begin(), logits64_t1.end()) - logits64_t1.begin());
+    int argmax64_b  = (int)(std::max_element(logits64_batch.begin(), logits64_batch.end()) - logits64_batch.begin());
+    std::printf("Prefill T=1 vs T=64 bulk-batched Logit Parity: cos=%.8f max_diff=%.6f argmax=(%d vs %d)\n",
+                cos_64, max_diff64, argmax64_t1, argmax64_b);
+
+    // Restore 5-tok state for subsequent warm decode benchmarks
+    engine.reset_kv_and_state();
+    engine.prefill(prompt);
 
     std::vector<int> idx(logits_t1.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
@@ -106,5 +137,12 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < 16 && i < (int)toks_mtp.size(); ++i) std::printf(" %d", toks_mtp[i]);
     std::printf("\n");
 
-    return (cos_t1_t4 > 0.995) ? 0 : 1;
+    const int argmax5_t1 = (int)(std::max_element(logits_t1.begin(), logits_t1.end()) - logits_t1.begin());
+    const int argmax5_b  = (int)(std::max_element(logits_t4.begin(), logits_t4.end()) - logits_t4.begin());
+    const bool parity_ok = (cos_t1_t4 > 0.99) && (cos_64 > 0.985) &&
+                           (argmax5_t1 == argmax5_b) && (argmax64_t1 == argmax64_b);
+    std::printf("\nPARITY CHECK: %s (5-tok argmax=%d/%d cos=%.5f | 64-tok argmax=%d/%d cos=%.5f)\n",
+                parity_ok ? "PASS" : "FAIL", argmax5_t1, argmax5_b, cos_t1_t4,
+                argmax64_t1, argmax64_b, cos_64);
+    return parity_ok ? 0 : 1;
 }

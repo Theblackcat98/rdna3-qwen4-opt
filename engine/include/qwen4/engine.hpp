@@ -88,12 +88,13 @@ public:
     void load(const std::string & first_shard_path, const EngineOptions & opts = {});
     void reset_kv_and_state();
 
-    // Advance trunk by T tokens (1 <= T <= 4) starting at current pos_.
-    // If compute_logits is true, computes full 248,320 logits for all T tokens into d_logits_.
+    // Advance trunk by T tokens (1 <= T <= kPrefillT) starting at current pos_.
+    // If compute_logits is true, computes full 248,320 logits into d_logits_.
+    // If logits_last_only is true (or T > kMaxT), computes ONLY token (T-1)'s logits into d_logits_[0].
     // Advances pos_ by T and appends tokens to token_history_.
-    void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true);
+    void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true, bool logits_last_only = false);
 
-    // Prefill an arbitrary-length prompt in chunks of T=4 (only computes logits on final chunk).
+    // Prefill an arbitrary-length prompt in fast batched chunks up to kPrefillT=256 (computes logits for final token into row 0).
     void prefill(const std::vector<int32_t> & prompt_tokens);
 
     // Copy logits for token index `tok_idx` (0..T-1) of the last forward_trunk() call to host.
@@ -244,6 +245,7 @@ private:
 
         void init(int slots);
         void reset();
+        void invalidate_range(int start_slot, int count);
         int  find_or_evict(int layer, int expert, bool & was_hit);
     };
 
@@ -260,11 +262,14 @@ private:
         bool has_inject, int T);
     void run_layer(int il, int pos0, int T, bool is_mtp_layer = false,
                    const int32_t * d_pos0 = nullptr, bool save_snaps = false);
-    void run_layer_pre_router(int il, int pos0, int T, const int32_t * d_pos0, bool save_snaps);
+    void run_layer_pre_router(int il, int pos0, int T, const int32_t * d_pos0, bool save_snaps,
+                              bool copy_router_d2h = true);
     void run_layer_shexp(int il, int T);
     void run_layer_post_moe(int il, int T);
     void run_cached_moe_dma(int il, int T);
     void run_cached_moe(int il, int T, bool router_already_copied = false);
+    void prefetch_moe_layer_async(int il, int buf_idx);
+    void prefill_mtp_chunk(int pos0, int chunk);
     int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
                                bool compute_logits = true);
     void restore_recurrent_snapshot(int snap_idx);
@@ -277,6 +282,9 @@ private:
     hipStream_t   dma_stream_ = nullptr;
     hipEvent_t    ev_router_  = nullptr;
     hipEvent_t    ev_dma_     = nullptr;
+    hipEvent_t    ev_prefill_start_  = nullptr;
+    hipEvent_t    ev_prefill_dma_[2] = {};
+    hipEvent_t    ev_prefill_use_[2] = {};
 
     // Host mmap pointers for embeddings (zero VRAM cost!)
     const BlockQ5_K   * h_tok_embd_   = nullptr;
@@ -315,61 +323,76 @@ private:
 
     MoeLruCache moe_cache_;
 
-    // Scratch Activation Buffers (sized for max T=4, 100% hipGraph-safe!)
+    // Scratch Activation Buffers (sized for kPrefillT=512 with zero-overhead aliasing, 100% hipGraph-safe!)
     static constexpr int kMaxT = 4;
-    PinnedBuffer h_emb_pin_;       // [kMaxT, 2048] F32
-    PinnedBuffer h_ple_pin_;       // [kMaxT, 2048] F32
-    PinnedBuffer h_router_ids_pin_;// [kMaxT * 8] int32_t
-    PinnedBuffer h_exp_ptrs_pin_;  // 3 * [kMaxT * 8] void*
+    static constexpr int kPrefillT = 512;
+    static constexpr int kIdxBatch = 64;
+    static constexpr int kBulkMoeThreshold = 64; // T >= 64 uses 2-layer double-buffered PCIe DMA + grouped MoE
+    static constexpr int kCachedPtrStride  = kBulkMoeThreshold * 8; // 512 slots for T < 64 LRU cache path
+
+    PinnedBuffer h_emb_pin_;       // [kPrefillT, 2048] F32
+    PinnedBuffer h_ple_pin_;       // [kPrefillT, 2048] F32
+    PinnedBuffer h_router_ids_pin_;// [kCachedPtrStride] int32_t
+    PinnedBuffer h_exp_ptrs_pin_;  // 3 * [kCachedPtrStride] void*
     PinnedBuffer h_argmax_pin_;    // [kMaxT] int32_t
 
-    DeviceBuffer d_emb_;           // [kMaxT, 2048] F32
-    DeviceBuffer d_ple_emb_;       // [kMaxT, 2048] F32
-    DeviceBuffer d_res_hc_;        // [kMaxT, 8192] F32
-    DeviceBuffer d_h_nextn_;       // [kMaxT, 8192] F32 (trunk residual before final head)
+    // Shared scratch pools for mutually-exclusive large [kPrefillT, 8192/12288] intermediates (saves 96 MiB!)
+    DeviceBuffer d_pool_a_;        // [kPrefillT, 12288] F32 -> qkvz / q_full / ple_key / hc_gate / mtp_h_in
+    DeviceBuffer d_pool_b_;        // [kPrefillT, 8192]  F32 -> qkv_conv / (q_rot + q_gate) / mtp_hnorm
+
+    DeviceBuffer d_emb_;           // [kPrefillT, 2048] F32
+    DeviceBuffer d_ple_emb_;       // [kPrefillT, 2048] F32
+    DeviceBuffer d_res_hc_;        // [kPrefillT, 8192] F32
+    DeviceBuffer d_h_nextn_;       // [kPrefillT, 8192] F32 (trunk residual before final head)
     DeviceBuffer d_h_mtp_a_;       // [8192] F32
     DeviceBuffer d_h_mtp_b_;       // [8192] F32
-    DeviceBuffer d_mtp_enorm_;     // [2048] F32
-    DeviceBuffer d_mtp_hnorm_;     // [8192] F32
-    DeviceBuffer d_mtp_eh_q8_;     // [4 * 128] BlockQ8_1
+    DeviceBuffer d_mtp_enorm_;     // [kPrefillT, 2048] F32
+    DeviceBuffer d_mtp_eh_q8_;     // [kPrefillT * 4 * 128] BlockQ8_1
 
-    DeviceBuffer d_hc_xn_f32_;     // [kMaxT, 8192] F32
-    DeviceBuffer d_hc_xn_q8_;      // [kMaxT, 256] BlockQ8_1
-    DeviceBuffer d_hc_lo_inj_;     // [kMaxT, 260] F32
-    DeviceBuffer d_hc_lo_q8_;      // [kMaxT, 8] BlockQ8_1 (for Q8_0 / Q5_K hc_up!)
-    DeviceBuffer d_hc_gate_;       // [kMaxT, 8192] F32
-    DeviceBuffer d_cur_f32_;       // [kMaxT, 2048] F32
-    DeviceBuffer d_cur_q8_;        // [kMaxT, 64] BlockQ8_1
-    DeviceBuffer d_branch_out_;    // [kMaxT, 2048] F32
+    DeviceBuffer d_hc_xn_f32_;     // [kPrefillT, 8192] F32
+    DeviceBuffer d_hc_xn_q8_;      // [kPrefillT, 256] BlockQ8_1
+    DeviceBuffer d_hc_lo_inj_;     // [kPrefillT, 260] F32
+    DeviceBuffer d_hc_lo_q8_;      // [kPrefillT, 8] BlockQ8_1 (for Q8_0 / Q5_K hc_up!)
+    DeviceBuffer d_cur_f32_;       // [kPrefillT, 2048] F32
+    DeviceBuffer d_cur_q8_;        // [kPrefillT, 64] BlockQ8_1
+    DeviceBuffer d_branch_out_;    // [kPrefillT, 2048] F32
 
-    // GDN / QSA / PLE scratch
-    DeviceBuffer d_qkvz_;          // [kMaxT, 12288] F32
-    DeviceBuffer d_qkv_conv_;      // [kMaxT, 8192] F32
-    DeviceBuffer d_ba_;            // [kMaxT, 64] F32
-    DeviceBuffer d_attn_out_q8_;   // [kMaxT, 128] BlockQ8_1 (4096 floats)
+    // GDN / QSA / PLE scratch (big tensors alias d_pool_a_ & d_pool_b_!)
+    DeviceBuffer d_ba_;            // [kPrefillT, 64] F32
+    DeviceBuffer d_attn_out_q8_;   // [kPrefillT, 128] BlockQ8_1 (4096 floats)
 
-    DeviceBuffer d_q_full_;        // [kMaxT, 8192] F32
-    DeviceBuffer d_k_in_;          // [kMaxT, 512] F32
-    DeviceBuffer d_v_in_;          // [kMaxT, 512] F32
-    DeviceBuffer d_q_rot_;         // [kMaxT, 4096] F32
-    DeviceBuffer d_q_gate_;        // [kMaxT, 4096] F32
-    DeviceBuffer d_idx_q_;         // [kMaxT, 512] F32
-    DeviceBuffer d_idx_k_;         // [kMaxT, 128] F32
-    DeviceBuffer d_idx_scores_;    // [kMaxT, max_ctx/4] F32
-    DeviceBuffer d_idx_sel_;       // [kMaxT, 512] int32_t
+    DeviceBuffer d_k_in_;          // [kPrefillT, 512] F32
+    DeviceBuffer d_v_in_;          // [kPrefillT, 512] F32
+    DeviceBuffer d_idx_q_;         // [kPrefillT, 512] F32
+    DeviceBuffer d_idx_k_;         // [kPrefillT, 128] F32
+    DeviceBuffer d_idx_scores_;    // [kIdxBatch, max_ctx/4 + 64] uint16_t FP16
+    DeviceBuffer d_idx_sel_;       // [kPrefillT, 512] int32_t
 
-    DeviceBuffer d_ple_key_;       // [kMaxT, 8192] F32
-    DeviceBuffer d_ple_val_;       // [kMaxT, 2048] F32
+    DeviceBuffer d_ple_val_;       // [kPrefillT, 2048] F32
+
+    // Aliased view helpers (fixed addresses -> 100% hipGraph-safe!)
+    float * ptr_qkvz()      { return d_pool_a_.as<float>(); }
+    float * ptr_q_full()    { return d_pool_a_.as<float>(); }
+    float * ptr_ple_key()   { return d_pool_a_.as<float>(); }
+    float * ptr_hc_gate()   { return d_pool_a_.as<float>(); }
+    float * ptr_mtp_h_in()  { return d_pool_a_.as<float>(); }
+    float * ptr_qkv_conv()  { return d_pool_b_.as<float>(); }
+    float * ptr_q_rot()     { return d_pool_b_.as<float>(); }
+    float * ptr_q_gate()    { return d_pool_b_.as<float>() + (size_t)kPrefillT * 4096; }
+    float * ptr_mtp_hnorm() { return d_pool_b_.as<float>(); }
 
     // MoE scratch
-    DeviceBuffer d_router_logits_; // [kMaxT, 256] F32
-    DeviceBuffer d_router_ids_;    // [kMaxT, 8] int32_t
-    DeviceBuffer d_router_ews_;    // [kMaxT, 8] F32
+    DeviceBuffer d_router_logits_; // [kPrefillT, 256] F32
+    DeviceBuffer d_router_ids_;    // [kPrefillT, 8] int32_t
+    DeviceBuffer d_router_ews_;    // [kPrefillT, 8] F32
     DeviceBuffer d_shexp_mid_f32_; // [kMaxT, 512] F32
-    DeviceBuffer d_shexp_mid_q8_;  // [kMaxT, 16] BlockQ8_1
-    DeviceBuffer d_shexp_out_;     // [kMaxT, 2048] F32
-    DeviceBuffer d_moe_act_q8_;    // [kMaxT * 8, 16] BlockQ8_1
-    DeviceBuffer d_exp_ptrs_;      // 3 * [kMaxT * 8] void*
+    DeviceBuffer d_shexp_mid_q8_;  // [kPrefillT, 16] BlockQ8_1
+    DeviceBuffer d_shexp_out_;     // [kPrefillT, 2048] F32
+    DeviceBuffer d_moe_act_q8_;    // [kPrefillT * 8, 16] BlockQ8_1
+    DeviceBuffer d_exp_ptrs_;      // 3 * [kCachedPtrStride] void*
+    DeviceBuffer d_exp_counts_;    // [256] int32_t (GPU MoE prefill grouping)
+    DeviceBuffer d_exp_offsets_;   // [256] int32_t
+    DeviceBuffer d_grouped_slots_; // [kPrefillT * 8] int32_t
 
     // Output logits, argmax & stochastic candidate filter buffers
     static constexpr int kMaxCands = 4096;

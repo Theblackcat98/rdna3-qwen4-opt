@@ -1125,18 +1125,16 @@ struct AttnGdnScratch {
     DeviceBuffer idx_q_rot;
     DeviceBuffer topk_hist;
     DeviceBuffer topk_state;
-    DeviceBuffer ple_gated;
+    DeviceBuffer ple_gated; // also aliases gdn_raw_out (512 * 4096 <= 512 * 8192)!
     DeviceBuffer ple_norm;
-    DeviceBuffer gdn_raw_out;
     bool ready = false;
     void ensure() {
         if (!ready) {
-            idx_q_rot.alloc(8 * 4 * 128 * sizeof(float));
-            topk_hist.alloc(8 * 256 * sizeof(uint32_t));
-            topk_state.alloc(8 * 4 * sizeof(uint32_t));
-            ple_gated.alloc(8 * 8192 * sizeof(float));
-            ple_norm.alloc(8 * 8192 * sizeof(float));
-            gdn_raw_out.alloc(8 * 32 * 128 * sizeof(float));
+            idx_q_rot.alloc(64 * 4 * 128 * sizeof(float));
+            topk_hist.alloc(64 * 256 * sizeof(uint32_t));
+            topk_state.alloc(64 * 4 * sizeof(uint32_t));
+            ple_gated.alloc(512 * 8192 * sizeof(float));
+            ple_norm.alloc(512 * 8192 * sizeof(float));
             ready = true;
         }
     }
@@ -1172,9 +1170,9 @@ void launch_gdn_delta_step_norm_gate(
     g_scratch.ensure();
     hipLaunchKernelGGL(kernel_gdn_delta_step_128wg, dim3(32, 4), dim3(128), 0, stream,
                        qkv_conv, ba, ssm_dt, ssm_a, ssm_state,
-                       g_scratch.gdn_raw_out.as<float>(), ssm_snaps, T);
+                       g_scratch.ple_gated.as<float>(), ssm_snaps, T);
     hipLaunchKernelGGL(kernel_gdn_norm_gate_q8, dim3(32, T), dim3(128), 0, stream,
-                       g_scratch.gdn_raw_out.as<float>(), qkvz, ssm_norm, out_q8, eps);
+                       g_scratch.ple_gated.as<float>(), qkvz, ssm_norm, out_q8, eps);
 }
 
 void launch_qsa_qkv_prep_store(
