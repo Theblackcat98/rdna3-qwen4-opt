@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.24)
+set(CMAKE_HIP_ARCHITECTURES "gfx1100" CACHE STRING "Target RDNA3 GPU" FORCE)
+project(qwen4_hip LANGUAGES CXX HIP)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_STANDARD 20)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+find_package(HIP REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(qwen4_core STATIC
+    src/gguf.cpp
+    src/vram_guard.cpp
+)
+target_include_directories(qwen4_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(qwen4_core PUBLIC hip::host Threads::Threads)
+target_compile_options(qwen4_core PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+
+# Milestone 0 smoke test: real GGUF loader + RX 7900 XT VRAM guard + hipGraph check
+add_executable(test_gguf_vram tests/test_gguf_vram.hip)
+set_source_files_properties(tests/test_gguf_vram.hip PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_gguf_vram PRIVATE qwen4_core hip::device)
+target_compile_options(test_gguf_vram PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
+)
+
+enable_testing()
+add_test(NAME gguf_vram_smoke COMMAND test_gguf_vram)
