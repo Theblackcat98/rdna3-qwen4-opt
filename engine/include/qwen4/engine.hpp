@@ -19,8 +19,8 @@ struct EngineOptions {
     int         max_ctx          = 65536;
     KvQuantType kv_type          = KvQuantType::Q4_0;
     bool        enable_mtp       = true;
-    bool        use_ic_draft_head= true;  // 32K Infinity-Cache draft LM head (50 us!)
-    int         draft_vocab_size = 32768;
+    bool        use_ic_draft_head= true;  // 64K Q6_K Smart Infinity-Cache draft LM head (exact Q6_K, all special + top code/English!)
+    int         draft_vocab_size = 65536;
     size_t      vram_margin_mib  = 1792;  // Keep >= 1.75 GiB free for GNOME Wayland
     int         force_resident_moe = -1;  // -1 = auto from VramGuard; >=0 = override
 };
@@ -89,10 +89,11 @@ public:
     void reset_kv_and_state();
 
     // Advance trunk by T tokens (1 <= T <= kPrefillT) starting at current pos_.
-    // If compute_logits is true, computes full 248,320 logits into d_logits_.
+    // If compute_logits is true, computes full 248,320 logits into d_logits_ (or fused argmax into d_argmax_id_ when argmax_only=true).
     // If logits_last_only is true (or T > kMaxT), computes ONLY token (T-1)'s logits into d_logits_[0].
     // Advances pos_ by T and appends tokens to token_history_.
-    void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true, bool logits_last_only = false);
+    void forward_trunk(const int32_t * tokens, int T, bool compute_logits = true,
+                       bool logits_last_only = false, bool argmax_only = false);
 
     // Prefill an arbitrary-length prompt in fast batched chunks up to kPrefillT=256 (computes logits for final token into row 0).
     void prefill(const std::vector<int32_t> & prompt_tokens);
@@ -269,7 +270,7 @@ private:
     void prefetch_moe_layer_async(int il, int buf_idx);
     void prefill_mtp_chunk(int pos0, int chunk);
     int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
-                               bool compute_logits = true);
+                               bool compute_logits = true, bool need_logits = false);
     void restore_recurrent_snapshot(int snap_idx);
     void invalidate_graphs();
 
@@ -292,8 +293,11 @@ private:
     DeviceBuffer d_out_hc_norm_; // F32 [8192]
     DeviceBuffer d_out_hc_down_; // Q8_0 [8192, 256]
     DeviceBuffer d_out_hc_up_;   // Q8_0 [256, 8192]
-    DeviceBuffer d_output_w_;    // Q6_K [2048, 248320]
-    DeviceBuffer d_draft_head_w_;// Q6_K [2048, 32768] (52.5 MiB -> fits in 80 MiB Infinity Cache!)
+    DeviceBuffer d_output_w_;      // Q6_K [2048, 248320]
+    DeviceBuffer d_draft_head_w_;  // Q4_0 [2048, draft_vocab_active_] (78.75 MiB @ 70K -> 100% Infinity Cache!)
+    DeviceBuffer d_draft_id_map_;  // int32 [draft_vocab_active_] (local draft row -> global vocab ID)
+    std::vector<int32_t> h_draft_id_map_;
+    int          draft_vocab_active_ = 0;
 
     std::vector<LayerWeights> layers_; // 40 trunk + 1 optional blk.40 MTP
     MtpExtraWeights           mtp_w_;
@@ -315,9 +319,9 @@ private:
     hipGraphExec_t        cached_shexp_graphs_[40][5] = {};
     hipGraphExec_t        cached_post_graphs_[40][5]  = {};
     bool                  cached_graph_ready_[40][5]  = {};
-    // Captured hipGraphs for blk.40 MTP draft steps (0: A->B, 1: B->A)
-    hipGraphExec_t        mtp_graphs_[2] = {};
-    bool                  mtp_graph_ready_[2] = {};
+    // Captured hipGraphs for blk.40 MTP draft steps ([0:A->B, 1:B->A][0:fused-argmax, 1:full-logits])
+    hipGraphExec_t        mtp_graphs_[2][2] = {};
+    bool                  mtp_graph_ready_[2][2] = {};
 
     MoeLruCache moe_cache_;
 

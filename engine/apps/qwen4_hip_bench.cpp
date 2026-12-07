@@ -14,7 +14,7 @@ int main(int argc, char ** argv) {
     opts.kv_type           = qwen4::KvQuantType::Q4_0;
     opts.enable_mtp        = true;
     opts.use_ic_draft_head = true;
-    opts.draft_vocab_size  = 49152; // 78.75 MiB -> fits in 80 MiB Infinity Cache with ~98% token coverage!
+    opts.draft_vocab_size  = 65536; // 64K exact Q6_K smart vocab (ALL 276 special + top 65K code/English tokens!)
 
     int n_gen     = 128;
     int synth_ctx = 0;

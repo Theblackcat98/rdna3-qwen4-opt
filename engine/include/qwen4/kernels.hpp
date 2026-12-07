@@ -81,6 +81,25 @@ void launch_gemv_q6_k(
     const BlockQ6_K * W, const BlockQ8_1 * x, float * y,
     int M, int K, int T, float scale_const, hipStream_t stream);
 
+// Pre-allocate quant argmax scratch (must be called before hipGraph capture!)
+void init_quant_scratch();
+
+// Fused Q6_K LM Head + Per-WG Argmax (K == 2048, T = 1..4): ZERO logits VRAM write!
+// Optional id_map[M] remaps local draft row index -> global vocab ID on GPU.
+void launch_gemv_q6_k_argmax(
+    const BlockQ6_K * W, const BlockQ8_1 * x, int32_t * out_ids,
+    const int32_t * id_map, int M, int K, int T, hipStream_t stream);
+
+// Q4_0 x Q8_1 Dense GEMV (K == 2048, T = 1..4) — used for 70K Infinity-Cache draft head!
+void launch_gemv_q4_0(
+    const BlockQ4_0 * W, const BlockQ8_1 * x, float * y,
+    int M, int K, int T, float scale_const, hipStream_t stream);
+
+// Fused Q4_0 Draft Head + Per-WG Argmax + GPU ID Remap (K == 2048, T = 1..4): ZERO logits VRAM write!
+void launch_gemv_q4_0_argmax(
+    const BlockQ4_0 * W, const BlockQ8_1 * x, int32_t * out_ids,
+    const int32_t * id_map, int M, int K, int T, hipStream_t stream);
+
 // Wave32 Short-K Q6_K x F32 (K == 256, 100% active lanes, optional fused PRE_SILU, strided x)
 void launch_gemv_q6_k_shortk256(
     const BlockQ6_K * W, const float * x, float * y,

@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <stdexcept>
+#include <thread>
 
 namespace qwen4 {
 
@@ -22,6 +24,114 @@ inline float fp16_to_f32_host(uint16_t h) {
     float out;
     std::memcpy(&out, &f, 4);
     return out;
+}
+
+// Fast GGUF metadata-only reader for building the smart English/Code/Special draft vocab ID map (~15 ms)
+std::vector<int32_t> build_smart_draft_vocab_ids(const std::string & gguf_path, int n_vocab, int dv) {
+    std::vector<std::string> tokens;
+    std::vector<int32_t>     types;
+
+    std::ifstream f(gguf_path, std::ios::binary);
+    if (f) {
+        auto rd_u32 = [&]() { uint32_t v = 0; f.read((char *)&v, 4); return v; };
+        auto rd_u64 = [&]() { uint64_t v = 0; f.read((char *)&v, 8); return v; };
+        auto rd_str = [&]() {
+            uint64_t len = rd_u64();
+            std::string s(len, '\0');
+            if (len > 0) f.read(s.data(), (std::streamsize)len);
+            return s;
+        };
+        auto ssz = [](uint32_t t) -> size_t {
+            switch (t) {
+                case 0: case 1: case 7: return 1;
+                case 2: case 3:         return 2;
+                case 4: case 5: case 6: return 4;
+                case 10: case 11: case 12: return 8;
+                default: return 0;
+            }
+        };
+        char magic[4] = {};
+        f.read(magic, 4);
+        if (std::memcmp(magic, "GGUF", 4) == 0) {
+            (void)rd_u32(); // ver
+            (void)rd_u64(); // n_tensors
+            const uint64_t n_kv = rd_u64();
+            for (uint64_t i = 0; i < n_kv && f.good(); ++i) {
+                const std::string key = rd_str();
+                const uint32_t vt = rd_u32();
+                if (vt == 8) {
+                    const uint64_t len = rd_u64();
+                    f.seekg((std::streamoff)len, std::ios::cur);
+                } else if (vt == 9) {
+                    const uint32_t et = rd_u32();
+                    const uint64_t cnt = rd_u64();
+                    if (key == "tokenizer.ggml.tokens" && et == 8) {
+                        tokens.resize(cnt);
+                        for (uint64_t j = 0; j < cnt; ++j) tokens[j] = rd_str();
+                    } else if (key == "tokenizer.ggml.token_type" && (et == 5 || et == 4)) {
+                        types.resize(cnt);
+                        f.read((char *)types.data(), (std::streamsize)(cnt * 4));
+                    } else if (et == 8) {
+                        for (uint64_t j = 0; j < cnt; ++j) {
+                            const uint64_t len = rd_u64();
+                            f.seekg((std::streamoff)len, std::ios::cur);
+                        }
+                    } else {
+                        f.seekg((std::streamoff)(ssz(et) * cnt), std::ios::cur);
+                    }
+                } else {
+                    f.seekg((std::streamoff)ssz(vt), std::ios::cur);
+                }
+                if (!tokens.empty() && !types.empty()) break;
+            }
+        }
+    }
+
+    std::vector<uint8_t> picked((size_t)n_vocab, 0);
+    std::vector<int32_t> ids;
+    ids.reserve((size_t)dv);
+    auto add_id = [&](int32_t id) {
+        if (id >= 0 && id < n_vocab && !picked[id] && (int)ids.size() < dv) {
+            picked[id] = 1;
+            ids.push_back(id);
+        }
+    };
+
+    // Priority 1: ALL special/control tokens (<|im_end|>, <think>, </think>, <tool_call>, etc.)!
+    if ((int)types.size() == n_vocab) {
+        for (int i = 0; i < n_vocab; ++i) {
+            if (types[i] != 1) add_id(i);
+        }
+    } else {
+        for (int i = std::max(0, n_vocab - 276); i < n_vocab; ++i) add_id(i);
+    }
+
+    // Priority 2: First 4,096 base tokens (all single bytes, punctuation, top multilingual & ASCII)
+    for (int i = 0; i < std::min(4096, n_vocab); ++i) add_id(i);
+
+    // Priority 3: Pure ASCII + GPT-2 BPE whitespace (Ġ=C4 A0, Ċ=C4 8A, ĉ=C4 89, č=C4 8D) in BPE merge rank order!
+    if ((int)tokens.size() == n_vocab) {
+        auto is_ascii_bpe = [](const std::string & s) -> bool {
+            for (size_t k = 0; k < s.size(); ) {
+                const uint8_t c0 = (uint8_t)s[k];
+                if (c0 < 0x80) { ++k; continue; }
+                if (c0 == 0xC4 && k + 1 < s.size()) {
+                    const uint8_t c1 = (uint8_t)s[k + 1];
+                    if (c1 == 0xA0 || c1 == 0x8A || c1 == 0x89 || c1 == 0x8D) { k += 2; continue; }
+                }
+                return false;
+            }
+            return true;
+        };
+        for (int i = 4096; i < n_vocab && (int)ids.size() < dv; ++i) {
+            if (is_ascii_bpe(tokens[i])) add_id(i);
+        }
+    }
+
+    // Priority 4: Fill any remaining slots in raw merge-rank order
+    for (int i = 0; i < n_vocab && (int)ids.size() < dv; ++i) add_id(i);
+
+    return ids;
 }
 
 inline void get_scale_min_k4_host(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
@@ -219,11 +329,13 @@ void Qwen4Engine::invalidate_graphs() {
         }
     }
     for (int m = 0; m < 2; ++m) {
-        if (mtp_graphs_[m]) {
-            (void)hipGraphExecDestroy(mtp_graphs_[m]);
-            mtp_graphs_[m] = nullptr;
+        for (int l = 0; l < 2; ++l) {
+            if (mtp_graphs_[m][l]) {
+                (void)hipGraphExecDestroy(mtp_graphs_[m][l]);
+                mtp_graphs_[m][l] = nullptr;
+            }
+            mtp_graph_ready_[m][l] = false;
         }
-        mtp_graph_ready_[m] = false;
     }
 }
 
@@ -254,6 +366,7 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
         HIP_CHECK(hipEventCreateWithFlags(&ev_prefill_use_[i], hipEventDisableTiming));
     }
     init_attn_gdn_scratch();
+    init_quant_scratch();
     gguf_.open(first_shard_path);
 
     const auto & cfg = gguf_.config();
@@ -281,9 +394,27 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
 
     if (has_mtp && opts_.use_ic_draft_head) {
         const int dv = std::min((int)cfg.n_vocab, opts_.draft_vocab_size);
-        const size_t draft_bytes = (size_t)dv * (cfg.n_embd / 256) * sizeof(BlockQ6_K);
+        draft_vocab_active_ = dv;
+        h_draft_id_map_ = build_smart_draft_vocab_ids(first_shard_path, (int)cfg.n_vocab, dv);
+        d_draft_id_map_.alloc((size_t)dv * sizeof(int32_t));
+        HIP_CHECK(hipMemcpy(d_draft_id_map_.ptr, h_draft_id_map_.data(),
+                            (size_t)dv * sizeof(int32_t), hipMemcpyHostToDevice));
+
+        // Gather exact Q6_K rows for the smart draft vocab (zero quantization loss, all 276 special + top 64K ASCII/code!)
+        const auto & out_ti = gguf_.require_tensor("output.weight");
+        const auto * h_out_q6 = reinterpret_cast<const BlockQ6_K *>(gguf_.tensor_data(out_ti));
+        const size_t row_blocks = cfg.n_embd / 256;
+        const size_t row_bytes  = row_blocks * sizeof(BlockQ6_K);
+        std::vector<BlockQ6_K> h_draft_q6((size_t)dv * row_blocks);
+        for (int r = 0; r < dv; ++r) {
+            const int32_t gid = h_draft_id_map_[r];
+            std::memcpy(h_draft_q6.data() + (size_t)r * row_blocks,
+                        h_out_q6 + (size_t)gid * row_blocks, row_bytes);
+        }
+
+        const size_t draft_bytes = h_draft_q6.size() * sizeof(BlockQ6_K);
         d_draft_head_w_.alloc(draft_bytes);
-        HIP_CHECK(hipMemcpy(d_draft_head_w_.ptr, d_output_w_.ptr, draft_bytes, hipMemcpyDeviceToDevice));
+        HIP_CHECK(hipMemcpy(d_draft_head_w_.ptr, h_draft_q6.data(), draft_bytes, hipMemcpyHostToDevice));
     }
 
     // 3. Upload all DENSE weights for all layers (blk.0..39 + optional blk.40)
@@ -536,7 +667,7 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
 
     char ic_buf[32];
     if (has_mtp && opts_.use_ic_draft_head) {
-        std::snprintf(ic_buf, sizeof(ic_buf), "%dK", opts_.draft_vocab_size / 1024);
+        std::snprintf(ic_buf, sizeof(ic_buf), "%dK-smart", draft_vocab_active_ / 1024);
     } else {
         std::snprintf(ic_buf, sizeof(ic_buf), "248K");
     }
@@ -1013,7 +1144,8 @@ void Qwen4Engine::run_layer(int il, int pos0, int T, bool /*is_mtp_layer*/,
 // Public Forward & Generation APIs
 // ============================================================================
 
-void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logits, bool logits_last_only) {
+void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logits,
+                                bool logits_last_only, bool argmax_only) {
     if (T < 1 || T > kPrefillT) throw std::runtime_error("forward_trunk: T out of range");
     const auto & cfg = gguf_.config();
     const int n_trunk = (int)cfg.n_layer_main();
@@ -1173,14 +1305,24 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
             run_hc_mix(d_res_hc_.as<float>() + (size_t)(T - 1) * 8192,
                        d_out_hc_norm_, d_out_hc_down_, GgmlType::Q8_0,
                        d_out_hc_up_, GgmlType::Q8_0, false, 1);
-            launch_gemv_q6_k(d_output_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(),
-                             d_logits_.as<float>(), (int)cfg.n_vocab, H, 1, 1.0f, stream_);
+            if (argmax_only) {
+                launch_gemv_q6_k_argmax(d_output_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(),
+                                        d_argmax_id_.as<int32_t>(), nullptr, (int)cfg.n_vocab, H, 1, stream_);
+            } else {
+                launch_gemv_q6_k(d_output_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(),
+                                 d_logits_.as<float>(), (int)cfg.n_vocab, H, 1, 1.0f, stream_);
+            }
         } else {
             run_hc_mix(d_res_hc_.as<float>(),
                        d_out_hc_norm_, d_out_hc_down_, GgmlType::Q8_0,
                        d_out_hc_up_, GgmlType::Q8_0, false, T);
-            launch_gemv_q6_k(d_output_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(),
-                             d_logits_.as<float>(), (int)cfg.n_vocab, H, T, 1.0f, stream_);
+            if (argmax_only) {
+                launch_gemv_q6_k_argmax(d_output_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(),
+                                        d_argmax_id_.as<int32_t>(), nullptr, (int)cfg.n_vocab, H, T, stream_);
+            } else {
+                launch_gemv_q6_k(d_output_w_.as<BlockQ6_K>(), d_cur_q8_.as<BlockQ8_1>(),
+                                 d_logits_.as<float>(), (int)cfg.n_vocab, H, T, 1.0f, stream_);
+            }
         }
         if (profile_enabled_) {
             HIP_CHECK(hipStreamSynchronize(stream_));
@@ -1282,7 +1424,7 @@ int32_t Qwen4Engine::argmax_trunk(int tok_idx) {
 }
 
 int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp,
-                                        float * d_h_out, bool compute_logits) {
+                                        float * d_h_out, bool compute_logits, bool need_logits) {
     const auto & cfg = gguf_.config();
     const int il = (int)cfg.n_layer_main(); // 40
     const int H  = (int)cfg.n_embd;         // 2048
@@ -1293,8 +1435,9 @@ int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int
     gather_token_embd_cpu(&token, 1, h_emb_pin_.as<float>());
     HIP_CHECK(hipMemcpyAsync(d_emb_.ptr, h_emb_pin_.ptr, H * sizeof(float), hipMemcpyHostToDevice, stream_));
 
-    // Check if we can run the captured blk.40 hipGraph (A->B = slot 0, B->A = slot 1)!
+    // Check if we can run the captured blk.40 hipGraph (A->B = slot 0, B->A = slot 1, lmode = 0:argmax / 1:logits)!
     int gslot = -1;
+    const int lmode = need_logits ? 1 : 0;
     if (use_hip_graph_ && compute_logits) {
         if (d_h_in == d_h_mtp_a_.as<float>() && d_h_out == d_h_mtp_b_.as<float>()) gslot = 0;
         else if (d_h_in == d_h_mtp_b_.as<float>() && d_h_out == d_h_mtp_a_.as<float>()) gslot = 1;
@@ -1319,31 +1462,38 @@ int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int
                        mtp_w_.hc_head_norm, mtp_w_.hc_head_down, GgmlType::Q5_K,
                        mtp_w_.hc_head_up, GgmlType::Q5_K, false, 1);
             const bool use_ic = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
-            const int V = use_ic ? std::min((int)cfg.n_vocab, opts_.draft_vocab_size) : (int)cfg.n_vocab;
+            const int V = use_ic ? draft_vocab_active_ : (int)cfg.n_vocab;
             const BlockQ6_K * w_head = use_ic ? d_draft_head_w_.as<BlockQ6_K>() : d_output_w_.as<BlockQ6_K>();
-            launch_gemv_q6_k(w_head, d_cur_q8_.as<BlockQ8_1>(), d_logits_.as<float>(), V, H, 1, 1.0f, stream_);
-            launch_argmax_f32(d_logits_.as<float>(), d_argmax_id_.as<int32_t>(), nullptr, V, stream_);
+            const int32_t * id_map = use_ic ? d_draft_id_map_.as<int32_t>() : nullptr;
+            if (!need_logits) {
+                launch_gemv_q6_k_argmax(w_head, d_cur_q8_.as<BlockQ8_1>(),
+                                        d_argmax_id_.as<int32_t>(), id_map, V, H, 1, stream_);
+            } else {
+                launch_gemv_q6_k(w_head, d_cur_q8_.as<BlockQ8_1>(),
+                                 d_logits_.as<float>(), V, H, 1, 1.0f, stream_);
+            }
         }
     };
 
     if (gslot >= 0) {
         HIP_CHECK(hipMemcpyAsync(d_pos0_mtp_.ptr, &pos_mtp, sizeof(int32_t), hipMemcpyHostToDevice, stream_));
-        if (!mtp_graph_ready_[gslot]) {
+        if (!mtp_graph_ready_[gslot][lmode]) {
             HIP_CHECK(hipStreamSynchronize(stream_));
             hipGraph_t g = nullptr;
             HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeGlobal));
             emit_mtp_body(d_pos0_mtp_.as<int32_t>());
             HIP_CHECK(hipStreamEndCapture(stream_, &g));
-            HIP_CHECK(hipGraphInstantiate(&mtp_graphs_[gslot], g, nullptr, nullptr, 0));
+            HIP_CHECK(hipGraphInstantiate(&mtp_graphs_[gslot][lmode], g, nullptr, nullptr, 0));
             HIP_CHECK(hipGraphDestroy(g));
-            mtp_graph_ready_[gslot] = true;
+            mtp_graph_ready_[gslot][lmode] = true;
         }
-        HIP_CHECK(hipGraphLaunch(mtp_graphs_[gslot], stream_));
+        HIP_CHECK(hipGraphLaunch(mtp_graphs_[gslot][lmode], stream_));
     } else {
         emit_mtp_body(nullptr);
         if (!compute_logits) return 0;
     }
 
+    if (need_logits) return 0; // caller extracts stochastic distribution from d_logits_
     HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr, sizeof(int32_t),
                              hipMemcpyDeviceToHost, stream_));
     HIP_CHECK(hipStreamSynchronize(stream_));
@@ -1360,8 +1510,11 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_t1(int32_t first_token, int n_
     for (int i = 0; i < n_tokens; ++i) {
         out.push_back(cur);
         if (i + 1 == n_tokens) break;
-        forward_trunk(&cur, 1, true);
-        cur = argmax_trunk(0);
+        forward_trunk(&cur, 1, true, false, /*argmax_only=*/true);
+        HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr, sizeof(int32_t),
+                                 hipMemcpyDeviceToHost, stream_));
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        cur = h_argmax_pin_.as<int32_t>()[0];
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
     auto t1 = std::chrono::steady_clock::now();
@@ -1425,19 +1578,14 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
         }
         out_stats.draft_proposed += k_draft;
 
-        // 2. Single batched trunk verify pass (T = k_draft + 1) WITH per-token GDN+PLE snapshots!
+        // 2. Single batched trunk verify pass (T = k_draft + 1) WITH per-token GDN+PLE snapshots + FUSED ARGMAX!
         const int T = k_draft + 1;
         const int saved_pos = pos_;
         const size_t saved_hist = token_history_.size();
-        forward_trunk(verify_buf, T, true);
+        forward_trunk(verify_buf, T, true, false, /*argmax_only=*/true);
         out_stats.verify_calls++;
 
-        // Argmax all T logit rows on GPU and copy T ints to host in one shot!
-        const int V = (int)gguf_.config().n_vocab;
-        for (int t = 0; t < T; ++t) {
-            launch_argmax_f32(d_logits_.as<float>() + (size_t)t * V,
-                              d_argmax_id_.as<int32_t>() + t, nullptr, V, stream_);
-        }
+        // Copy T fused-argmax ints to host in one shot!
         HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr,
                                  (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
         HIP_CHECK(hipStreamSynchronize(stream_));
@@ -1636,7 +1784,8 @@ GenerateResult Qwen4Engine::generate_stream(
     const int V_full = (int)cfg.n_vocab;
     const bool has_mtp = (layers_.size() > cfg.n_layer_main());
     const bool use_ic  = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
-    const int V_draft  = use_ic ? std::min(V_full, opts_.draft_vocab_size) : V_full;
+    const int V_draft  = use_ic ? draft_vocab_active_ : V_full;
+    const std::vector<int32_t> * draft_map_ptr = use_ic ? &h_draft_id_map_ : nullptr;
     const bool pure_greedy = (sp.temp <= 0.0f) && (sp.presence_penalty == 0.0f) && (sp.repeat_penalty == 1.0f);
 
     if ((int)prompt_tokens.size() >= opts_.max_ctx - 8) {
@@ -1666,7 +1815,8 @@ GenerateResult Qwen4Engine::generate_stream(
 
     // Helper: extract SparseDist for T rows from d_logits_[0..T-1] using fast GPU candidate filter
     std::vector<float> host_full_fallback;
-    auto extract_dists = [&](int T_rows, int V_dim, SparseDist * out_dists) {
+    auto extract_dists = [&](int T_rows, int V_dim, SparseDist * out_dists,
+                             const std::vector<int32_t> * id_map = nullptr) {
         const float margin = std::max(18.0f, 16.0f * std::max(sp.temp, 1.0f) + std::fabs(sp.presence_penalty) + 2.0f);
         launch_logit_candidates_f32(d_logits_.as<float>(), V_dim, T_rows, margin, kMaxCands,
                                     d_argmax_id_.as<int32_t>(), d_max_val_.as<float>(),
@@ -1692,6 +1842,11 @@ GenerateResult Qwen4Engine::generate_stream(
                                     (size_t)V_dim * sizeof(float), hipMemcpyDeviceToHost));
                 cands.resize((size_t)V_dim);
                 for (int i = 0; i < V_dim; ++i) cands[i] = {i, host_full_fallback[i]};
+            }
+            if (id_map != nullptr) {
+                for (auto & c : cands) {
+                    if (c.id >= 0 && c.id < (int)id_map->size()) c.id = (*id_map)[c.id];
+                }
             }
             out_dists[t] = build_dist_from_cands(cands, sp, seen_mask);
         }
@@ -1800,13 +1955,16 @@ GenerateResult Qwen4Engine::generate_stream(
 
         if (!use_mtp) {
             // Standard T=1 decode
-            forward_trunk(&cur_tok, 1, true);
+            forward_trunk(&cur_tok, 1, true, false, /*argmax_only=*/pure_greedy);
             if (has_mtp) {
                 HIP_CHECK(hipMemcpyAsync(d_prefill_h_prev_.ptr, d_h_nextn_.ptr, 8192 * sizeof(float),
                                          hipMemcpyDeviceToDevice, stream_));
             }
             if (pure_greedy) {
-                cur_tok = argmax_trunk(0);
+                HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr, sizeof(int32_t),
+                                         hipMemcpyDeviceToHost, stream_));
+                HIP_CHECK(hipStreamSynchronize(stream_));
+                cur_tok = h_argmax_pin_.as<int32_t>()[0];
             } else {
                 extract_dists(1, V_full, target_dists);
                 cur_tok = target_dists[0].sample(rng);
@@ -1825,9 +1983,9 @@ GenerateResult Qwen4Engine::generate_stream(
         const int d_pos0 = pos_ - 1;
 
         for (int d = 0; d < k_draft; ++d) {
-            int32_t next_d = run_mtp_draft_step(verify_buf[d], h_in, d_pos0 + d, h_out, true);
+            int32_t next_d = run_mtp_draft_step(verify_buf[d], h_in, d_pos0 + d, h_out, true, !pure_greedy);
             if (!pure_greedy) {
-                extract_dists(1, V_draft, &draft_dists[d]);
+                extract_dists(1, V_draft, &draft_dists[d], draft_map_ptr);
                 next_d = draft_dists[d].sample(rng);
             }
             verify_buf[d + 1] = next_d;
@@ -1838,17 +1996,13 @@ GenerateResult Qwen4Engine::generate_stream(
         const int T = k_draft + 1;
         const int saved_pos  = pos_;
         const size_t saved_hist = token_history_.size();
-        forward_trunk(verify_buf, T, true);
+        forward_trunk(verify_buf, T, true, false, /*argmax_only=*/pure_greedy);
         res.mtp.verify_calls++;
 
         int n_acc = 0;
         int32_t bonus_tok = 0;
 
         if (pure_greedy) {
-            for (int t = 0; t < T; ++t) {
-                launch_argmax_f32(d_logits_.as<float>() + (size_t)t * V_full,
-                                  d_argmax_id_.as<int32_t>() + t, nullptr, V_full, stream_);
-            }
             HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr,
                                      (size_t)T * sizeof(int32_t), hipMemcpyDeviceToHost, stream_));
             HIP_CHECK(hipStreamSynchronize(stream_));

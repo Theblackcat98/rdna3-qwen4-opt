@@ -482,7 +482,7 @@ int main(int argc, char ** argv) {
     opts.kv_type           = qwen4::KvQuantType::Q4_0;
     opts.enable_mtp        = true;
     opts.use_ic_draft_head = true;
-    opts.draft_vocab_size  = 49152;
+    opts.draft_vocab_size  = 65536;
     opts.vram_margin_mib   = 1792;
 
     int  n_draft           = 2;
@@ -544,7 +544,7 @@ int main(int argc, char ** argv) {
                 "  -c, --ctx <N>              Context length (default: 65536; supports up to 262144)\n"
                 "  --kv <q4_0|q8_0>           KV cache quantization (default: q4_0)\n"
                 "  --mtp <0..3>               NextN MTP draft tokens (default: 2; 0 disables MTP)\n"
-                "  --draft-vocab <N>          Infinity-Cache draft head vocab (default: 49152)\n"
+                "  --draft-vocab <N>          Smart exact-Q6_K draft head vocab (default: 65536)\n"
                 "  --vram-margin <MiB>        VRAM safety margin for desktop GPU (default: 1792)\n"
                 "  --temp / --top-p / --top-k / --min-p / --presence-penalty / --repeat-penalty\n"
                 "  --reasoning <on|off>       Default thinking mode (default: on)\n"

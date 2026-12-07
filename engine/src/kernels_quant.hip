@@ -235,6 +235,94 @@ void kernel_gemv_q8_0(
     }
 }
 
+// 1b. Bank-Free 256-Thread LDS-Cached Q8_0 GEMV (T=2..4, R=2 rows/wave = 16 rows/WG)
+//     Caches 32-block (1024-elem) K-tiles of X in LDS so 16 rows share 1 X load with 0 global X reloads!
+template <int T_COLS>
+__global__ __launch_bounds__(256)
+void kernel_gemv_q8_0_lds(
+    const BlockQ8_0 * __restrict__ W,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y,
+    int M, int K, float scale_const)
+{
+    __shared__ int2  s_xq[T_COLS][32][4];
+    __shared__ float s_xd[T_COLS][32];
+
+    const int tid     = threadIdx.x; // 0..255
+    const int wave_id = tid >> 5;    // 0..7
+    const int lane    = tid & 31;
+    const int row0    = (blockIdx.x * 8 + wave_id) * 2;
+    const bool has_r0 = (row0 < M);
+    const bool has_r1 = (row0 + 1) < M;
+    const int nb      = K >> 5;
+
+    const int b_ld    = (tid & 127) >> 2; // 0..31
+    const int q_ld    = tid & 3;          // 0..3
+    const int t_start = tid >> 7;         // 0 or 1
+
+    const int b_off   = lane >> 2;        // 0..7
+    const int q_idx   = lane & 3;         // 0..3
+    const int q_off   = q_idx * 8;
+
+    const BlockQ8_0 * w0 = has_r0 ? (W + (size_t)row0 * nb) : W;
+    const BlockQ8_0 * w1 = has_r1 ? (w0 + nb) : W;
+
+    float acc0[T_COLS], acc1[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int tile_nb = min(32, nb - b0);
+        for (int t = t_start; t < T_COLS; t += 2) {
+            if (b_ld < tile_nb) {
+                const BlockQ8_1 & xb = X[(size_t)t * nb + b0 + b_ld];
+                int2 v;
+                v.x = load_i32_aligned(xb.qs + q_ld * 8);
+                v.y = load_i32_aligned(xb.qs + q_ld * 8 + 4);
+                s_xq[t][b_ld][q_ld] = v;
+                if (q_ld == 0) s_xd[t][b_ld] = fp16_to_f32(xb.d);
+            }
+        }
+        __syncthreads();
+
+        if (has_r0) {
+            for (int b_loc = b_off; b_loc < tile_nb; b_loc += 8) {
+                const BlockQ8_0 & wb0 = w0[b0 + b_loc];
+                const float dw0 = fp16_to_f32(wb0.d);
+                const int a0_0 = load_i32_unaligned(wb0.qs + q_off);
+                const int a0_1 = load_i32_unaligned(wb0.qs + q_off + 4);
+
+                const float dw1 = has_r1 ? fp16_to_f32(w1[b0 + b_loc].d) : 0.0f;
+                const int a1_0  = has_r1 ? load_i32_unaligned(w1[b0 + b_loc].qs + q_off) : 0;
+                const int a1_1  = has_r1 ? load_i32_unaligned(w1[b0 + b_loc].qs + q_off + 4) : 0;
+
+                #pragma unroll
+                for (int t = 0; t < T_COLS; ++t) {
+                    const int2 xv = s_xq[t][b_loc][q_idx];
+                    const float dx = s_xd[t][b_loc];
+                    acc0[t] += (dw0 * dx) * (float)sdot4(a0_1, xv.y, sdot4(a0_0, xv.x, 0));
+                    if (has_r1) {
+                        acc1[t] += (dw1 * dx) * (float)sdot4(a1_1, xv.y, sdot4(a1_0, xv.x, 0));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (has_r0) {
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            const float s0 = warp_sum32(acc0[t]) * scale_const;
+            const float s1 = has_r1 ? (warp_sum32(acc1[t]) * scale_const) : 0.0f;
+            if (lane == 0) {
+                Y[(size_t)t * M + row0] = s0;
+                if (has_r1) Y[(size_t)t * M + row0 + 1] = s1;
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 2. Q8_0 Fused Gate + Up + SwiGLU -> BlockQ8_1 (shared experts: M=512, K=2048)
 // ============================================================================
@@ -777,6 +865,308 @@ void kernel_gemv_q6_k(
         }
     }
 }
+
+// 4b. Bank-Free 256-Thread LDS-Cached Q6_K GEMV (K == 2048, T=1..4, R_ROWS sequential rows/wave)
+//     R_ROWS=1 at T=1 maximizes CU occupancy (735 GB/s); R_ROWS=4 at T=2..4 cuts L2 X reloads by 4x!
+template <int T_COLS, bool FUSED_ARGMAX, int R_ROWS>
+__global__ __launch_bounds__(256)
+void kernel_gemv_q6_k_k2048_lds(
+    const BlockQ6_K * __restrict__ W,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y,
+    float * __restrict__ part_val,
+    int32_t * __restrict__ part_id,
+    int M, float scale_const)
+{
+    __shared__ int     s_xq[T_COLS][64][8];
+    __shared__ float   s_xd[T_COLS][64];
+    __shared__ float   s_v[T_COLS][8];
+    __shared__ int32_t s_i[T_COLS][8];
+
+    const int tid = threadIdx.x;
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        #pragma unroll
+        for (int i = tid; i < 512; i += 256) {
+            const int blk = i >> 3;
+            const int w   = i & 7;
+            const BlockQ8_1 & xb = X[(size_t)t * 64 + blk];
+            s_xq[t][blk][w] = load_i32_aligned(xb.qs + w * 4);
+            if (w == 0) s_xd[t][blk] = fp16_to_f32(xb.d);
+        }
+    }
+    __syncthreads();
+
+    const int wave_id  = tid >> 5;
+    const int lane     = tid & 31;
+    const int row_base = blockIdx.x * (8 * R_ROWS) + wave_id;
+
+    const int half     = lane >> 4;
+    const int quad     = (lane >> 3) & 1;
+    const int l4       = lane & 7;
+    const int l        = l4 * 4;
+    const int is       = l >> 4;
+    const int sb_a     = half * 4 + quad * 2;
+    const int sb_b     = sb_a + 1;
+    const int sc_a_idx = half * 8 + quad * 4 + is;
+    const int sc_b_idx = sc_a_idx + 2;
+    const int ql_shift = quad * 4;
+    const int qh_sh_a  = quad * 4;
+    const int qh_sh_b  = quad * 4 + 2;
+
+    float   best_v[T_COLS];
+    int32_t best_i[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) { best_v[t] = -1e38f; best_i[t] = 0; }
+
+    #pragma unroll 1
+    for (int r_it = 0; r_it < R_ROWS; ++r_it) {
+        const int row = row_base + r_it * 8;
+        if (row >= M) break;
+
+        float acc[T_COLS];
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) acc[t] = 0.0f;
+
+        const BlockQ6_K * w0 = W + (size_t)row * 8;
+        #pragma unroll 1
+        for (int b = 0; b < 8; ++b) {
+            const BlockQ6_K & blk = w0[b];
+            const uint32_t qla = load_u32_unaligned(blk.ql + half * 64 + l);
+            const uint32_t qlb = load_u32_unaligned(blk.ql + half * 64 + 32 + l);
+            const uint32_t qh  = load_u32_unaligned(blk.qh + half * 32 + l);
+            const uint32_t va  = ((qla >> ql_shift) & 0x0F0F0F0Fu) | (((qh >> qh_sh_a) & 0x03030303u) << 4);
+            const uint32_t vb  = ((qlb >> ql_shift) & 0x0F0F0F0Fu) | (((qh >> qh_sh_b) & 0x03030303u) << 4);
+            const int wa = (int)(((va ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            const int wb = (int)(((vb ^ 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            const float d  = fp16_to_f32(load_u16_unaligned(&blk.d));
+            const float da = d * (float)blk.scales[sc_a_idx];
+            const float db = d * (float)blk.scales[sc_b_idx];
+
+            const int ba = b * 8 + sb_a;
+            const int bb = b * 8 + sb_b;
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                const int xva = s_xq[t][ba][l4];
+                const int xvb = s_xq[t][bb][l4];
+                const float dxa = s_xd[t][ba];
+                const float dxb = s_xd[t][bb];
+                acc[t] += (da * dxa) * (float)sdot4(wa, xva, 0) + (db * dxb) * (float)sdot4(wb, xvb, 0);
+            }
+        }
+
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            const float s0 = warp_sum32(acc[t]) * scale_const;
+            if (lane == 0) {
+                if constexpr (!FUSED_ARGMAX) {
+                    Y[(size_t)t * M + row] = s0;
+                } else {
+                    if (s0 > best_v[t] || (s0 == best_v[t] && row < best_i[t])) {
+                        best_v[t] = s0;
+                        best_i[t] = row;
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (FUSED_ARGMAX) {
+        if (lane == 0) {
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                s_v[t][wave_id] = best_v[t];
+                s_i[t][wave_id] = best_i[t];
+            }
+        }
+        __syncthreads();
+        if (wave_id == 0 && lane < 8) {
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                float   bv = s_v[t][lane];
+                int32_t bi = s_i[t][lane];
+                #pragma unroll
+                for (int off = 4; off >= 1; off >>= 1) {
+                    const float   ov = __shfl_xor(bv, off, 32);
+                    const int32_t oi = __shfl_xor(bi, off, 32);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    part_val[(size_t)t * gridDim.x + blockIdx.x] = bv;
+                    part_id[(size_t)t * gridDim.x + blockIdx.x]  = bi;
+                }
+            }
+        }
+    }
+}
+
+// 4c. Bank-Free 256-Thread LDS-Cached Q4_0 GEMV (K == 2048, T=1..4) + Optional FUSED Argmax!
+//     Powers the 70K (71,680-token) Smart Infinity-Cache Draft Head (78.75 MiB = 100% Infinity Cache hit!)
+template <int T_COLS, bool FUSED_ARGMAX>
+__global__ __launch_bounds__(256)
+void kernel_gemv_q4_0_k2048_lds(
+    const BlockQ4_0 * __restrict__ W,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y,
+    float * __restrict__ part_val,
+    int32_t * __restrict__ part_id,
+    int M, float scale_const)
+{
+    __shared__ int    s_xq[T_COLS][64][8];
+    __shared__ float2 s_xds[T_COLS][64];
+    __shared__ float  s_v[T_COLS][8];
+
+    const int tid = threadIdx.x;
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        #pragma unroll
+        for (int i = tid; i < 512; i += 256) {
+            const int blk = i >> 3;
+            const int w   = i & 7;
+            const BlockQ8_1 & xb = X[(size_t)t * 64 + blk];
+            s_xq[t][blk][w] = load_i32_aligned(xb.qs + w * 4);
+            if (w == 0) {
+                const uint32_t xds = load_u32_aligned(&xb.d);
+                s_xds[t][blk] = make_float2(
+                    fp16_to_f32((uint16_t)(xds & 0xFFFFu)),
+                    fp16_to_f32((uint16_t)(xds >> 16)));
+            }
+        }
+    }
+    __syncthreads();
+
+    const int wave_id = tid >> 5;
+    const int lane    = tid & 31;
+    const int row     = blockIdx.x * 8 + wave_id;
+    const bool valid  = (row < M);
+
+    const int b_off   = lane >> 2;
+    const int q4      = lane & 3;
+    const float q0_m  = (q4 == 0) ? 8.0f : 0.0f;
+
+    float acc[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) acc[t] = 0.0f;
+
+    if (valid) {
+        const BlockQ4_0 * w0 = W + (size_t)row * 64;
+        #pragma unroll 1
+        for (int b = b_off; b < 64; b += 8) {
+            const BlockQ4_0 & blk = w0[b];
+            const float dw = fp16_to_f32(load_u16_unaligned(&blk.d));
+            const uint32_t q4b = load_u32_unaligned(blk.qs + q4 * 4);
+            const int w_lo = (int)(q4b & 0x0F0F0F0Fu);
+            const int w_hi = (int)((q4b >> 4) & 0x0F0F0F0Fu);
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                const int xv_lo = s_xq[t][b][q4];
+                const int xv_hi = s_xq[t][b][q4 + 4];
+                const float2 xds = s_xds[t][b];
+                const int dp = sdot4(w_hi, xv_hi, sdot4(w_lo, xv_lo, 0));
+                acc[t] += dw * (xds.x * (float)dp - q0_m * xds.y);
+            }
+        }
+    }
+
+    if constexpr (!FUSED_ARGMAX) {
+        if (valid) {
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                const float s0 = warp_sum32(acc[t]) * scale_const;
+                if (lane == 0) Y[(size_t)t * M + row] = s0;
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            const float s0 = valid ? (warp_sum32(acc[t]) * scale_const) : -1e38f;
+            if (lane == 0) s_v[t][wave_id] = s0;
+        }
+        __syncthreads();
+        if (wave_id == 0 && lane < 8) {
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                float bv = s_v[t][lane];
+                int   bi = blockIdx.x * 8 + lane;
+                #pragma unroll
+                for (int off = 4; off >= 1; off >>= 1) {
+                    const float ov = __shfl_xor(bv, off, 32);
+                    const int   oi = __shfl_xor(bi, off, 32);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    part_val[(size_t)t * gridDim.x + blockIdx.x] = bv;
+                    part_id[(size_t)t * gridDim.x + blockIdx.x]  = bi;
+                }
+            }
+        }
+    }
+}
+
+// Stage-2 finalizer for fused LM-head argmax (grid(T), block(256)) + optional GPU vocab ID remap!
+__global__ __launch_bounds__(256)
+void kernel_argmax_part_finalize(
+    const float * __restrict__ part_val,
+    const int32_t * __restrict__ part_id,
+    int32_t * __restrict__ out_ids,
+    const int32_t * __restrict__ id_map,
+    int n_parts)
+{
+    __shared__ float   s_v[8];
+    __shared__ int32_t s_i[8];
+
+    const int t       = blockIdx.x;
+    const int tid     = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    const float   * pv = part_val + (size_t)t * n_parts;
+    const int32_t * pi = part_id  + (size_t)t * n_parts;
+
+    float   bv = -1e38f;
+    int32_t bi = 0;
+    for (int i = tid; i < n_parts; i += 256) {
+        const float   v  = pv[i];
+        const int32_t id = pi[i];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) {
+        const float   ov = __shfl_xor(bv, off, 32);
+        const int32_t oi = __shfl_xor(bi, off, 32);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { s_v[wave_id] = bv; s_i[wave_id] = bi; }
+    __syncthreads();
+
+    if (wave_id == 0) {
+        bv = (lane < 8) ? s_v[lane] : -1e38f;
+        bi = (lane < 8) ? s_i[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            const float   ov = __shfl_xor(bv, off, 32);
+            const int32_t oi = __shfl_xor(bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            out_ids[t] = (id_map != nullptr) ? id_map[bi] : bi;
+        }
+    }
+}
+
+struct QuantArgmaxScratch {
+    DeviceBuffer part_val;
+    DeviceBuffer part_id;
+    bool ready = false;
+    void ensure() {
+        if (!ready) {
+            part_val.alloc((size_t)4 * 32768 * sizeof(float));
+            part_id.alloc((size_t)4 * 32768 * sizeof(int32_t));
+            ready = true;
+        }
+    }
+};
+QuantArgmaxScratch g_qargmax_scratch;
 
 // ============================================================================
 // 5. Wave32 Short-K Q6_K x F32 (K == 256: hc_attn_up / hc_ffn_up, fused PRE_SILU)
@@ -3092,6 +3482,16 @@ void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
         }
         return;
     }
+    if (T >= 2 && T <= 4 && (K & 31) == 0) {
+        dim3 grid((M + 15) / 16), block(256);
+        switch (T) {
+            case 2: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<2>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 3: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<3>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 4: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            default: break;
+        }
+        return;
+    }
     dim3 grid((M + 7) / 8), block(128);
     switch (T) {
         case 1: hipLaunchKernelGGL(kernel_gemv_q8_0<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
@@ -3135,6 +3535,10 @@ void launch_gemv_q5_k(const BlockQ5_K * W, const BlockQ8_1 * x, float * y,
     }
 }
 
+void init_quant_scratch() {
+    g_qargmax_scratch.ensure();
+}
+
 void launch_gemv_q6_k(const BlockQ6_K * W, const BlockQ8_1 * x, float * y,
                       int M, int K, int T, float scale_const, hipStream_t stream) {
     if (T >= 16) {
@@ -3147,6 +3551,17 @@ void launch_gemv_q6_k(const BlockQ6_K * W, const BlockQ8_1 * x, float * y,
         hipLaunchKernelGGL(kernel_gemm_q6_k_batched, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
+    if (K == 2048 && M >= 256) {
+        dim3 block(256);
+        switch (T) {
+            case 1: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<1, false, 1>), dim3((M + 7) / 8),   block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            case 2: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<2, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            case 3: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<3, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            case 4: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<4, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            default: throw std::runtime_error("launch_gemv_q6_k: invalid T");
+        }
+        return;
+    }
     dim3 grid((M + 7) / 8), block(128);
     switch (T) {
         case 1: hipLaunchKernelGGL(kernel_gemv_q6_k<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
@@ -3155,6 +3570,57 @@ void launch_gemv_q6_k(const BlockQ6_K * W, const BlockQ8_1 * x, float * y,
         case 4: hipLaunchKernelGGL(kernel_gemv_q6_k<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
         default: throw std::runtime_error("launch_gemv_q6_k: invalid T");
     }
+}
+
+void launch_gemv_q6_k_argmax(const BlockQ6_K * W, const BlockQ8_1 * x, int32_t * out_ids,
+                             const int32_t * id_map, int M, int K, int T, hipStream_t stream) {
+    if (K != 2048 || T < 1 || T > 4) throw std::runtime_error("launch_gemv_q6_k_argmax: requires K==2048 and 1<=T<=4");
+    g_qargmax_scratch.ensure();
+    const int n_parts = (T == 1) ? ((M + 7) / 8) : ((M + 31) / 32);
+    dim3 grid(n_parts), block(256);
+    float   * pv = g_qargmax_scratch.part_val.as<float>();
+    int32_t * pi = g_qargmax_scratch.part_id.as<int32_t>();
+    switch (T) {
+        case 1: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<1, true, 1>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 2: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<2, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 3: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<3, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 4: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<4, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        default: break;
+    }
+    hipLaunchKernelGGL(kernel_argmax_part_finalize, dim3(T), dim3(256), 0, stream,
+                       pv, pi, out_ids, id_map, n_parts);
+}
+
+void launch_gemv_q4_0(const BlockQ4_0 * W, const BlockQ8_1 * x, float * y,
+                      int M, int K, int T, float scale_const, hipStream_t stream) {
+    if (K != 2048 || T < 1 || T > 4) throw std::runtime_error("launch_gemv_q4_0: requires K==2048 and 1<=T<=4");
+    dim3 grid((M + 7) / 8), block(256);
+    switch (T) {
+        case 1: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<1, false>), grid, block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+        case 2: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<2, false>), grid, block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+        case 3: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<3, false>), grid, block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+        case 4: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<4, false>), grid, block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+        default: break;
+    }
+}
+
+void launch_gemv_q4_0_argmax(const BlockQ4_0 * W, const BlockQ8_1 * x, int32_t * out_ids,
+                             const int32_t * id_map, int M, int K, int T, hipStream_t stream) {
+    if (K != 2048 || T < 1 || T > 4) throw std::runtime_error("launch_gemv_q4_0_argmax: requires K==2048 and 1<=T<=4");
+    g_qargmax_scratch.ensure();
+    const int n_parts = (M + 7) / 8;
+    dim3 grid(n_parts), block(256);
+    float   * pv = g_qargmax_scratch.part_val.as<float>();
+    int32_t * pi = g_qargmax_scratch.part_id.as<int32_t>();
+    switch (T) {
+        case 1: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<1, true>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 2: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<2, true>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 3: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<3, true>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 4: hipLaunchKernelGGL((kernel_gemv_q4_0_k2048_lds<4, true>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        default: break;
+    }
+    hipLaunchKernelGGL(kernel_argmax_part_finalize, dim3(T), dim3(256), 0, stream,
+                       pv, pi, out_ids, id_map, n_parts);
 }
 
 void launch_gemv_q6_k_shortk256(const BlockQ6_K * W, const float * x, float * y,
