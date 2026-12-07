@@ -22,10 +22,11 @@ target_compile_options(qwen4_core PRIVATE -O3 -Wall -Wextra -Wno-unused-paramete
 
 add_library(qwen4_kernels STATIC
     src/kernels_quant.hip
+    src/kernels_quant_dyn.hip
     src/kernels_fused.hip
     src/kernels_attn_gdn.hip
 )
-set_source_files_properties(src/kernels_quant.hip src/kernels_fused.hip src/kernels_attn_gdn.hip PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/kernels_quant.hip src/kernels_quant_dyn.hip src/kernels_fused.hip src/kernels_attn_gdn.hip PROPERTIES LANGUAGE HIP)
 target_include_directories(qwen4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(qwen4_kernels PUBLIC qwen4_core PRIVATE hip::device)
 target_compile_options(qwen4_kernels PRIVATE

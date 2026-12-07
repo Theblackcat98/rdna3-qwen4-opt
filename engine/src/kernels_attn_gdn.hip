@@ -1610,8 +1610,8 @@ struct AttnGdnScratch {
             topk_state.alloc(64 * 4 * sizeof(uint32_t));
             ple_gated.alloc(512 * 8192 * sizeof(float));
             ple_norm.alloc(512 * 8192 * sizeof(float));
-            fa_part_o.alloc((size_t)4 * 16 * 32 * 256 * sizeof(float));
-            fa_part_ml.alloc((size_t)4 * 16 * 32 * sizeof(float2));
+            fa_part_o.alloc((size_t)8 * 16 * 32 * 256 * sizeof(float));
+            fa_part_ml.alloc((size_t)8 * 16 * 32 * sizeof(float2));
             ready = true;
         }
     }
@@ -1758,7 +1758,7 @@ void launch_qsa_sparse_flash_attn_gate_q8(
     int pos0, int T, int max_ctx, int top_k_blocks, hipStream_t stream,
     const int32_t * d_pos0)
 {
-    if (T <= 4) {
+    if (T <= 8) {
         g_scratch.ensure();
         constexpr int kSplitK = 32;
         if (kv_type == KvQuantType::Q4_0) {

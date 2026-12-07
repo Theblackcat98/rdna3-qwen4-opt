@@ -51,7 +51,7 @@ struct MtpStats {
     uint64_t draft_proposed    = 0;
     uint64_t draft_accepted    = 0;
     uint64_t verify_calls      = 0;
-    uint64_t acc_by_slot[4]    = {};
+    uint64_t acc_by_slot[8]    = {};
     double   decode_ms         = 0.0;
 };
 
@@ -143,40 +143,52 @@ private:
 
         // Hyper-Connections
         DeviceBuffer hc_attn_norm;        // F32 [8192]
-        DeviceBuffer hc_attn_down_inject; // Q8_0 (trunk) or Q5_K (blk.40) [8192, 260]
-        DeviceBuffer hc_attn_up;          // Q6_K (trunk) or Q5_K (blk.40) [256, 8192]
-        GgmlType     hc_down_type = GgmlType::Q8_0;
-        GgmlType     hc_up_type   = GgmlType::Q6_K;
+        DeviceBuffer hc_attn_down_inject; // [8192, 260] (any quant)
+        DeviceBuffer hc_attn_up;          // [256, 8192] (any quant)
+        GgmlType     hc_attn_down_type = GgmlType::Q8_0;
+        GgmlType     hc_attn_up_type   = GgmlType::Q6_K;
 
         DeviceBuffer hc_ffn_norm;         // F32 [8192]
         DeviceBuffer hc_ffn_down_inject;
         DeviceBuffer hc_ffn_up;
+        GgmlType     hc_ffn_down_type  = GgmlType::Q8_0;
+        GgmlType     hc_ffn_up_type    = GgmlType::Q6_K;
 
         // GDN (30 layers)
-        DeviceBuffer attn_qkv_gate;       // Q5_K [2048, 12288]
+        DeviceBuffer attn_qkv_gate;       // [2048, 12288] (any quant)
+        GgmlType     attn_qkv_type     = GgmlType::Q5_K;
         DeviceBuffer ssm_conv1d;          // F32 [4, 8192]
         DeviceBuffer ssm_dt;              // F32 [32]
         DeviceBuffer ssm_a;               // F32 [32]
-        DeviceBuffer ssm_beta_alpha;      // Q8_0 [2048, 64]
+        DeviceBuffer ssm_beta_alpha;      // [2048, 64] (any quant)
+        GgmlType     ssm_ba_type       = GgmlType::Q8_0;
         DeviceBuffer ssm_norm;            // F32 [128]
-        DeviceBuffer ssm_out;             // Q8_0 [4096, 2048]
+        DeviceBuffer ssm_out;             // [4096, 2048] (any quant)
+        GgmlType     ssm_out_type      = GgmlType::Q8_0;
 
         // QSA (10 trunk + blk.40)
-        DeviceBuffer attn_q;              // Q8_0 / Q5_K [2048, 8192]
-        DeviceBuffer attn_k;              // Q8_0 / Q5_K [2048, 512]
-        DeviceBuffer attn_v;              // Q8_0 / Q5_K [2048, 512]
-        DeviceBuffer attn_output;         // Q8_0 / Q5_K [4096, 2048]
-        GgmlType     attn_type = GgmlType::Q8_0;
+        DeviceBuffer attn_q;              // [2048, 8192] (any quant)
+        DeviceBuffer attn_k;              // [2048, 512]
+        DeviceBuffer attn_v;              // [2048, 512]
+        DeviceBuffer attn_output;         // [4096, 2048]
+        GgmlType     attn_q_type       = GgmlType::Q8_0;
+        GgmlType     attn_k_type       = GgmlType::Q8_0;
+        GgmlType     attn_v_type       = GgmlType::Q8_0;
+        GgmlType     attn_out_type     = GgmlType::Q8_0;
         DeviceBuffer attn_q_norm;         // F32 [256]
         DeviceBuffer attn_k_norm;         // F32 [256]
-        DeviceBuffer idx_q_proj;          // BF16 [2048, 512]
-        DeviceBuffer idx_k_proj;          // BF16 [2048, 128]
+        DeviceBuffer idx_q_proj;          // [2048, 512] (BF16 or quantized)
+        DeviceBuffer idx_k_proj;          // [2048, 128]
+        GgmlType     idx_q_type        = GgmlType::BF16;
+        GgmlType     idx_k_type        = GgmlType::BF16;
         DeviceBuffer idx_q_norm;          // F32 [128]
         DeviceBuffer idx_k_norm;          // F32 [128]
 
         // Layer-1 PLE
-        DeviceBuffer ple_key;             // BF16 [2048, 8192]
-        DeviceBuffer ple_value;           // BF16 [2048, 2048]
+        DeviceBuffer ple_key;             // [2048, 8192] (BF16 or quantized)
+        DeviceBuffer ple_value;           // [2048, 2048]
+        GgmlType     ple_key_type      = GgmlType::BF16;
+        GgmlType     ple_val_type      = GgmlType::BF16;
         DeviceBuffer ple_norm_key;        // F32 [8192]
         DeviceBuffer ple_norm_query;      // F32 [8192]
         DeviceBuffer ple_norm_conv;       // F32 [8192]
@@ -185,27 +197,36 @@ private:
         // MoE Router + Shared Expert
         DeviceBuffer ffn_gate_inp;        // F32 [2048, 256]
         DeviceBuffer ffn_gate_inp_shexp;  // F32 [2048]
-        DeviceBuffer ffn_gate_shexp;      // Q8_0 / Q5_K [2048, 512]
-        DeviceBuffer ffn_up_shexp;        // Q8_0 / Q5_K [2048, 512]
-        DeviceBuffer ffn_down_shexp;      // Q8_0 / Q5_K [512, 2048]
-        GgmlType     shexp_type = GgmlType::Q8_0;
+        DeviceBuffer ffn_gate_shexp;      // [2048, 512] (any quant)
+        DeviceBuffer ffn_up_shexp;        // [2048, 512]
+        DeviceBuffer ffn_down_shexp;      // [512, 2048]
+        GgmlType     shexp_gate_type   = GgmlType::Q8_0;
+        GgmlType     shexp_down_type   = GgmlType::Q8_0;
 
         // MoE Experts: EITHER GPU resident OR contiguous 1-DMA pinned host slabs [256][gate|up|down]
         DeviceBuffer ffn_gate_exps_gpu;
         DeviceBuffer ffn_up_exps_gpu;
         DeviceBuffer ffn_down_exps_gpu;
         PinnedBuffer ffn_exps_slab_host;
-        GgmlType     moe_gate_type = GgmlType::IQ4_XS;
-        GgmlType     moe_down_type = GgmlType::Q4_K;
+        GgmlType     moe_gate_type     = GgmlType::IQ4_XS;
+        GgmlType     moe_down_type     = GgmlType::Q4_K;
+        size_t       gate_exp_bytes    = 0;
+        size_t       up_exp_bytes      = 0;
+        size_t       down_exp_bytes    = 0;
+        size_t       slab_exp_bytes    = 0;
+        size_t       moe_layer_bytes   = 0;
     };
 
     struct MtpExtraWeights {
         DeviceBuffer enorm;        // F32 [2048]
         DeviceBuffer hnorm;        // F32 [8192]
-        DeviceBuffer eh_proj;      // Q5_K [4096, 2048]
+        DeviceBuffer eh_proj;      // [4096, 2048] (any quant)
+        GgmlType     eh_proj_type      = GgmlType::Q5_K;
         DeviceBuffer hc_head_norm; // F32 [8192]
-        DeviceBuffer hc_head_down; // Q5_K [8192, 256]
-        DeviceBuffer hc_head_up;   // Q5_K [256, 8192]
+        DeviceBuffer hc_head_down; // [8192, 256]
+        DeviceBuffer hc_head_up;   // [256, 8192]
+        GgmlType     hc_head_down_type = GgmlType::Q5_K;
+        GgmlType     hc_head_up_type   = GgmlType::Q5_K;
     };
 
     struct GdnState {
@@ -223,15 +244,12 @@ private:
         DeviceBuffer k_pooled_d; // [max_ctx/4] FP16 scales (128 KiB/layer @ 256K)
     };
 
-    // GPU MoE LRU Cache for non-resident layers (1 contiguous 1.625 MiB slab per slot -> 1 DMA/miss!)
+    // GPU MoE LRU Cache for non-resident layers (1 contiguous dynamically-sized slab per slot -> 1 DMA/miss!)
     struct MoeLruCache {
         int n_slots = 0;
-        size_t gate_exp_bytes = 0;
-        size_t up_exp_bytes   = 0;
-        size_t down_exp_bytes = 0;
-        size_t slab_bytes     = 0; // gate + up + down
+        size_t slab_bytes = 0; // max(gate+up+down) across non-resident layers (aligned to 256 B)
 
-        DeviceBuffer d_slab_pool;  // [n_slots][gate | up | down]
+        DeviceBuffer d_slab_pool;  // [n_slots][slab_bytes]
 
         // Per-slot owner: (layer, expert) or (-1, -1)
         std::vector<int16_t> slot_layer;
@@ -242,7 +260,7 @@ private:
         // Direct lookup: layer [0..39] x expert [0..255] -> slot index or -1
         int32_t lookup[40][256];
 
-        void init(int slots);
+        void init(int slots, size_t max_slab_bytes);
         void reset();
         void invalidate_range(int start_slot, int count);
         int  find_or_evict(int layer, int expert, bool & was_hit);
@@ -285,16 +303,23 @@ private:
     hipEvent_t    ev_prefill_dma_[2] = {};
     hipEvent_t    ev_prefill_use_[2] = {};
 
-    // Host mmap pointers for embeddings (zero VRAM cost!)
-    const BlockQ5_K   * h_tok_embd_   = nullptr;
-    const BlockIQ4_NL * h_ple_embd_   = nullptr;
+    // Host mmap pointers for embeddings (zero VRAM cost, ANY GGML quant!)
+    const void * h_tok_embd_      = nullptr;
+    GgmlType     tok_embd_type_   = GgmlType::Q5_K;
+    size_t       tok_row_bytes_   = 0;
+    const void * h_ple_embd_      = nullptr;
+    GgmlType     ple_embd_type_   = GgmlType::IQ4_NL;
+    size_t       ple_head_bytes_  = 0;
 
     // Global head weights
-    DeviceBuffer d_out_hc_norm_; // F32 [8192]
-    DeviceBuffer d_out_hc_down_; // Q8_0 [8192, 256]
-    DeviceBuffer d_out_hc_up_;   // Q8_0 [256, 8192]
-    DeviceBuffer d_output_w_;      // Q6_K [2048, 248320]
-    DeviceBuffer d_draft_head_w_;  // Q4_0 [2048, draft_vocab_active_] (78.75 MiB @ 70K -> 100% Infinity Cache!)
+    DeviceBuffer d_out_hc_norm_;   // F32 [8192]
+    DeviceBuffer d_out_hc_down_;   // [8192, 256] (any quant)
+    DeviceBuffer d_out_hc_up_;     // [256, 8192] (any quant)
+    GgmlType     out_hc_down_type_ = GgmlType::Q8_0;
+    GgmlType     out_hc_up_type_   = GgmlType::Q8_0;
+    DeviceBuffer d_output_w_;      // [2048, 248320] (Q6_K, Q8_0, Q5_K, Q4_K, etc.)
+    GgmlType     output_type_      = GgmlType::Q6_K;
+    DeviceBuffer d_draft_head_w_;  // [2048, draft_vocab_active_] (same quant as output_type_!)
     DeviceBuffer d_draft_id_map_;  // int32 [draft_vocab_active_] (local draft row -> global vocab ID)
     std::vector<int32_t> h_draft_id_map_;
     int          draft_vocab_active_ = 0;
@@ -306,27 +331,28 @@ private:
     std::vector<GdnState> gdn_states_;      // indexed by layer 0..39 (non-empty for GDN)
     std::vector<QsaCache> qsa_caches_;      // indexed by layer 0..40 (non-empty for QSA)
     DeviceBuffer          d_ple_conv_hist_; // [9, 8192] F32
-    DeviceBuffer          d_ple_conv_snaps_;// [3, 9, 8192] F32
+    DeviceBuffer          d_ple_conv_snaps_;// [n_snaps_, 9, 8192] F32
+    int                   n_snaps_ = 0;
     DeviceBuffer          d_pos0_;          // [1] int32_t (for hipGraph dynamic pos0!)
     DeviceBuffer          d_pos0_mtp_;      // [1] int32_t (for blk.40 MTP hipGraph!)
     DeviceBuffer          d_prefill_h_prev_;// [8192] F32 (cross-chunk carryover for MTP prefill!)
 
-    // Captured hipGraphs for all resident trunk layers blk.0..n_res-1 (indexed by T=1..4)
-    hipGraphExec_t        resident_graphs_[5] = {};
-    bool                  resident_graph_ready_[5] = {};
+    // Captured hipGraphs for all resident trunk layers blk.0..n_res-1 (indexed by T=1..8)
+    hipGraphExec_t        resident_graphs_[9] = {};
+    bool                  resident_graph_ready_[9] = {};
     // Captured hipGraphs for cached trunk layers blk.n_res..39 (pre-router, shexp, post-MoE)
-    hipGraphExec_t        cached_pre_graphs_[40][5]   = {};
-    hipGraphExec_t        cached_shexp_graphs_[40][5] = {};
-    hipGraphExec_t        cached_post_graphs_[40][5]  = {};
-    bool                  cached_graph_ready_[40][5]  = {};
+    hipGraphExec_t        cached_pre_graphs_[40][9]   = {};
+    hipGraphExec_t        cached_shexp_graphs_[40][9] = {};
+    hipGraphExec_t        cached_post_graphs_[40][9]  = {};
+    bool                  cached_graph_ready_[40][9]  = {};
     // Captured hipGraphs for blk.40 MTP draft steps ([0:A->B, 1:B->A][0:fused-argmax, 1:full-logits])
     hipGraphExec_t        mtp_graphs_[2][2] = {};
     bool                  mtp_graph_ready_[2][2] = {};
 
     MoeLruCache moe_cache_;
 
-    // Scratch Activation Buffers (sized for kPrefillT=512 with zero-overhead aliasing, 100% hipGraph-safe!)
-    static constexpr int kMaxT = 4;
+    // Scratch Activation Buffers (sized for kPrefillT=512 with zero-overhead aliasing, 100% hipGraph-safe for T=1..8!)
+    static constexpr int kMaxT = 8;
     static constexpr int kPrefillT = 512;
     static constexpr int kIdxBatch = 64;
     static constexpr int kBulkMoeThreshold = 64; // T >= 64 uses 2-layer double-buffered PCIe DMA + grouped MoE

@@ -100,6 +100,55 @@ void launch_gemv_q4_0_argmax(
     const BlockQ4_0 * W, const BlockQ8_1 * x, int32_t * out_ids,
     const int32_t * id_map, int M, int K, int T, hipStream_t stream);
 
+// ============================================================================
+// Universal Dynamic-Quant RDNA3 Kernels (supports IQ3_XXS, IQ3_S, Q3_K, Q2_K,
+// IQ4_XS, IQ4_NL, Q4_K, Q4_0, Q5_K, Q6_K, Q8_0, F16, BF16; T = 1..512!)
+// ============================================================================
+void init_dyn_quant_tables();
+
+void launch_gemv_dyn(
+    GgmlType type, const void * W, const BlockQ8_1 * x, float * y,
+    int M, int K, int T, float scale_const, hipStream_t stream);
+
+void launch_gemv_swiglu_dyn(
+    GgmlType type, const void * W_gate, const void * W_up, const BlockQ8_1 * x,
+    float * y_f32, BlockQ8_1 * y_q8, int M, int K, int T, hipStream_t stream);
+
+void launch_lm_head_argmax_dyn(
+    GgmlType type, const void * W, const BlockQ8_1 * x,
+    int32_t * out_ids, const int32_t * id_map,
+    int M, int K, int T, hipStream_t stream);
+
+void launch_moe_swiglu_q8_dyn(
+    GgmlType type, const void * W_gate, const void * W_up,
+    const BlockQ8_1 * x, const int32_t * expert_ids,
+    BlockQ8_1 * act_q8_out, int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_swiglu_q8_ptrs_dyn(
+    GgmlType type, const void * const * gate_ptrs, const void * const * up_ptrs,
+    const BlockQ8_1 * x, BlockQ8_1 * act_q8_out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_down_reduce_dyn(
+    GgmlType type, const void * W_down, const BlockQ8_1 * act_q8,
+    const int32_t * expert_ids, const float * expert_weights,
+    const float * shared_out, float * out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_down_reduce_ptrs_dyn(
+    GgmlType type, const void * const * down_ptrs, const BlockQ8_1 * act_q8,
+    const float * expert_weights, const float * shared_out, float * out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_prefill_grouped_dyn(
+    GgmlType gate_type, GgmlType down_type,
+    const void * W_gate, const void * W_up, const void * W_down,
+    const BlockQ8_1 * x_q8, const int32_t * expert_ids, const float * expert_weights,
+    const float * shared_out, BlockQ8_1 * act_q8_tmp, float * out,
+    int32_t * d_exp_counts, int32_t * d_exp_offsets, int32_t * d_grouped_slots,
+    int M_ff, int H, int n_expert, int n_used, int T, hipStream_t stream,
+    size_t exp_byte_stride = 0);
+
 // Wave32 Short-K Q6_K x F32 (K == 256, 100% active lanes, optional fused PRE_SILU, strided x)
 void launch_gemv_q6_k_shortk256(
     const BlockQ6_K * W, const float * x, float * y,

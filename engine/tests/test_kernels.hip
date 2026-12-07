@@ -1,4 +1,5 @@
 #include "qwen4/gguf.hpp"
+#include "qwen4/dequant_cpu.hpp"
 #include "qwen4/hip_check.hpp"
 #include "qwen4/kernels.hpp"
 #include "qwen4/vram_guard.hpp"
@@ -497,6 +498,220 @@ int main() {
         });
         if (!id_ok) all_ok = false;
         check("Fused Router 256->Top8 (ids OK)", r_ews, g_ews, 0.99999, us_rt, (double)tr.nbytes / 1e9);
+    }
+
+    // 7. Universal Dynamic-Quant Kernels (IQ3_XXS, IQ3_S, Q3_K, Q2_K, IQ4_XS, IQ4_NL, Q4_K, Q4_0, Q5_0, Q5_K, Q6_K, Q8_0, F16, BF16)
+    {
+        qwen4::init_dyn_quant_tables();
+        std::printf("\n--- Dynamic Quant Kernels (Synthetic Blocks vs Exact CPU Dequant) ---\n");
+        std::mt19937 rng_q(1337);
+        auto fill_valid_quant = [&](qwen4::GgmlType qt, int rows, int K) -> std::vector<uint8_t> {
+            const auto ti = qwen4::ggml_type_info(qt);
+            const size_t nblk_row = (size_t)K / ti.block_size;
+            const size_t total_blk = (size_t)rows * nblk_row;
+            std::vector<uint8_t> buf(total_blk * ti.type_size);
+            for (auto & b : buf) b = (uint8_t)(rng_q() & 0xFF);
+            // Patch FP16/BF16 scale fields to well-conditioned finite values (avoid NaN/Inf/huge exponents)
+            auto rand_fp16 = [&]() -> uint16_t {
+                static const uint16_t kScales[8] = {
+                    0x2C00, 0x3000, 0x3200, 0x3400, 0x3600, 0x3800, 0xB400, 0xB800
+                }; // 0.0625..0.5 and -0.25/-0.5
+                return kScales[rng_q() & 7];
+            };
+            auto rand_pos_fp16 = [&]() -> uint16_t {
+                static const uint16_t kScales[4] = {0x2C00, 0x3000, 0x3400, 0x3800};
+                return kScales[rng_q() & 3];
+            };
+            for (size_t i = 0; i < total_blk; ++i) {
+                uint8_t * p = buf.data() + i * ti.type_size;
+                switch (qt) {
+                    case qwen4::GgmlType::F16: {
+                        uint16_t h = rand_fp16();
+                        std::memcpy(p, &h, 2);
+                        break;
+                    }
+                    case qwen4::GgmlType::BF16: {
+                        static const uint16_t kBf[8] = {0x3E00, 0x3E80, 0x3F00, 0xBE00, 0xBE80, 0xBF00, 0x3D80, 0xBD80};
+                        uint16_t h = kBf[rng_q() & 7];
+                        std::memcpy(p, &h, 2);
+                        break;
+                    }
+                    case qwen4::GgmlType::Q4_0:
+                    case qwen4::GgmlType::Q5_0:
+                    case qwen4::GgmlType::Q8_0:
+                    case qwen4::GgmlType::IQ4_NL:
+                    case qwen4::GgmlType::IQ4_XS:
+                    case qwen4::GgmlType::IQ3_XXS:
+                    case qwen4::GgmlType::IQ3_S: {
+                        uint16_t d = rand_pos_fp16();
+                        std::memcpy(p, &d, 2);
+                        break;
+                    }
+                    case qwen4::GgmlType::Q4_K:
+                    case qwen4::GgmlType::Q5_K: {
+                        uint16_t d = rand_pos_fp16(), dm = rand_pos_fp16();
+                        std::memcpy(p, &d, 2);
+                        std::memcpy(p + 2, &dm, 2);
+                        break;
+                    }
+                    case qwen4::GgmlType::Q2_K: {
+                        uint16_t d = rand_pos_fp16(), dm = rand_pos_fp16();
+                        std::memcpy(p + 80, &d, 2);
+                        std::memcpy(p + 82, &dm, 2);
+                        break;
+                    }
+                    case qwen4::GgmlType::Q3_K: {
+                        uint16_t d = rand_pos_fp16();
+                        std::memcpy(p + 108, &d, 2);
+                        break;
+                    }
+                    case qwen4::GgmlType::Q6_K: {
+                        uint16_t d = rand_pos_fp16();
+                        std::memcpy(p + 208, &d, 2);
+                        break;
+                    }
+                    default: break;
+                }
+            }
+            return buf;
+        };
+
+        const qwen4::GgmlType test_types[] = {
+            qwen4::GgmlType::IQ3_XXS, qwen4::GgmlType::IQ3_S,
+            qwen4::GgmlType::Q3_K,    qwen4::GgmlType::Q2_K,
+            qwen4::GgmlType::IQ4_XS,  qwen4::GgmlType::IQ4_NL,
+            qwen4::GgmlType::Q4_K,    qwen4::GgmlType::Q4_0,
+            qwen4::GgmlType::Q5_0,    qwen4::GgmlType::Q5_K,
+            qwen4::GgmlType::Q6_K,    qwen4::GgmlType::Q8_0,
+            qwen4::GgmlType::F16,     qwen4::GgmlType::BF16
+        };
+
+        const int M = 128, K = 512, T = 3;
+        auto h_x = make_x(K, T);
+        qwen4::DeviceBuffer d_x(h_x.size() * sizeof(float));
+        qwen4::DeviceBuffer d_xq8((size_t)T * (K / 32) * sizeof(qwen4::BlockQ8_1));
+        qwen4::DeviceBuffer d_y((size_t)T * M * sizeof(float));
+        HIP_CHECK(hipMemcpy(d_x.ptr, h_x.data(), d_x.bytes, hipMemcpyHostToDevice));
+        qwen4::launch_quantize_q8_1(d_x.as<float>(), d_xq8.as<qwen4::BlockQ8_1>(), K, T, stream);
+
+        for (auto qt : test_types) {
+            auto h_w = fill_valid_quant(qt, M, K);
+            const size_t row_b = qwen4::ggml_row_bytes(qt, K);
+            qwen4::DeviceBuffer d_w(h_w.size());
+            HIP_CHECK(hipMemcpy(d_w.ptr, h_w.data(), h_w.size(), hipMemcpyHostToDevice));
+
+            qwen4::launch_gemv_dyn(qt, d_w.ptr, d_xq8.as<qwen4::BlockQ8_1>(), d_y.as<float>(), M, K, T, 1.0f, stream);
+            std::vector<float> got((size_t)T * M);
+            HIP_CHECK(hipMemcpy(got.data(), d_y.ptr, d_y.bytes, hipMemcpyDeviceToHost));
+
+            std::vector<float> ref((size_t)T * M), wrow(K);
+            for (int r = 0; r < M; ++r) {
+                qwen4::dequant_row_cpu(qt, h_w.data() + (size_t)r * row_b, wrow.data(), K);
+                for (int t = 0; t < T; ++t) {
+                    double s = 0;
+                    for (int k = 0; k < K; ++k) s += wrow[k] * h_x[(size_t)t * K + k];
+                    ref[(size_t)t * M + r] = (float)s;
+                }
+            }
+            char label[64];
+            std::snprintf(label, sizeof(label), "GEMV_DYN %-8s (T=%d)", qwen4::ggml_type_info(qt).name, T);
+            check(label, ref, got, 0.9990, 0.0, 0.0);
+        }
+
+        // Test Dynamic MoE (IQ3_XXS Gate/Up + IQ3_S Down, resident + ptrs + grouped prefill!)
+        {
+            const int n_exp = 16, n_used = 4, M_ff = 256, H_m = 512, Tm = 5;
+            const auto gt = qwen4::GgmlType::IQ3_XXS;
+            const auto dt = qwen4::GgmlType::IQ3_S;
+            auto h_wg = fill_valid_quant(gt, n_exp * M_ff, H_m);
+            auto h_wu = fill_valid_quant(gt, n_exp * M_ff, H_m);
+            auto h_wd = fill_valid_quant(dt, n_exp * H_m, M_ff);
+            const size_t g_eb = (size_t)M_ff * qwen4::ggml_row_bytes(gt, H_m);
+            const size_t d_eb = (size_t)H_m  * qwen4::ggml_row_bytes(dt, M_ff);
+
+            auto h_xm = make_x(H_m, Tm);
+            auto h_sh = make_x(H_m, Tm);
+            std::vector<int32_t> h_ids(Tm * n_used);
+            std::vector<float> h_ews(Tm * n_used, 0.25f);
+            for (int i = 0; i < Tm * n_used; ++i) h_ids[i] = (i * 5 + 3) % n_exp;
+
+            // CPU Reference
+            std::vector<float> ref((size_t)Tm * H_m, 0.0f);
+            std::vector<float> rg(H_m), ru(H_m), rd(M_ff), mid(M_ff);
+            for (int t = 0; t < Tm; ++t) {
+                for (int k = 0; k < H_m; ++k) ref[(size_t)t * H_m + k] = h_sh[(size_t)t * H_m + k];
+                for (int e = 0; e < n_used; ++e) {
+                    int eid = h_ids[t * n_used + e];
+                    float ew = h_ews[t * n_used + e];
+                    for (int r = 0; r < M_ff; ++r) {
+                        qwen4::dequant_row_cpu(gt, h_wg.data() + (size_t)eid * g_eb + (size_t)r * qwen4::ggml_row_bytes(gt, H_m), rg.data(), H_m);
+                        qwen4::dequant_row_cpu(gt, h_wu.data() + (size_t)eid * g_eb + (size_t)r * qwen4::ggml_row_bytes(gt, H_m), ru.data(), H_m);
+                        double sg = 0, su = 0;
+                        for (int k = 0; k < H_m; ++k) { sg += rg[k] * h_xm[(size_t)t * H_m + k]; su += ru[k] * h_xm[(size_t)t * H_m + k]; }
+                        mid[r] = silu_cpu((float)sg) * (float)su;
+                    }
+                    for (int r = 0; r < H_m; ++r) {
+                        qwen4::dequant_row_cpu(dt, h_wd.data() + (size_t)eid * d_eb + (size_t)r * qwen4::ggml_row_bytes(dt, M_ff), rd.data(), M_ff);
+                        double sd = 0;
+                        for (int m = 0; m < M_ff; ++m) sd += rd[m] * mid[m];
+                        ref[(size_t)t * H_m + r] += ew * (float)sd;
+                    }
+                }
+            }
+
+            qwen4::DeviceBuffer d_wg(h_wg.size()), d_wu(h_wu.size()), d_wd(h_wd.size());
+            qwen4::DeviceBuffer d_xm(h_xm.size() * sizeof(float)), d_xmq8((size_t)Tm * (H_m / 32) * sizeof(qwen4::BlockQ8_1));
+            qwen4::DeviceBuffer d_sh(h_sh.size() * sizeof(float)), d_out((size_t)Tm * H_m * sizeof(float));
+            qwen4::DeviceBuffer d_ids(h_ids.size() * sizeof(int32_t)), d_ews(h_ews.size() * sizeof(float));
+            qwen4::DeviceBuffer d_act((size_t)Tm * n_used * (M_ff / 32) * sizeof(qwen4::BlockQ8_1));
+            qwen4::DeviceBuffer d_cnt(n_exp * sizeof(int32_t)), d_off(n_exp * sizeof(int32_t)), d_gsl(Tm * n_used * sizeof(int32_t));
+            HIP_CHECK(hipMemcpy(d_wg.ptr, h_wg.data(), h_wg.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_wu.ptr, h_wu.data(), h_wu.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_wd.ptr, h_wd.data(), h_wd.size(), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_xm.ptr, h_xm.data(), d_xm.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_sh.ptr, h_sh.data(), d_sh.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_ids.ptr, h_ids.data(), d_ids.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_ews.ptr, h_ews.data(), d_ews.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_quantize_q8_1(d_xm.as<float>(), d_xmq8.as<qwen4::BlockQ8_1>(), H_m, Tm, stream);
+
+            // Direct dynamic MoE
+            qwen4::launch_moe_swiglu_q8_dyn(gt, d_wg.ptr, d_wu.ptr, d_xmq8.as<qwen4::BlockQ8_1>(),
+                d_ids.as<int32_t>(), d_act.as<qwen4::BlockQ8_1>(), M_ff, H_m, n_used, Tm, stream);
+            qwen4::launch_moe_down_reduce_dyn(dt, d_wd.ptr, d_act.as<qwen4::BlockQ8_1>(),
+                d_ids.as<int32_t>(), d_ews.as<float>(), d_sh.as<float>(), d_out.as<float>(), H_m, M_ff, n_used, Tm, stream);
+            std::vector<float> got_dir((size_t)Tm * H_m);
+            HIP_CHECK(hipMemcpy(got_dir.data(), d_out.ptr, d_out.bytes, hipMemcpyDeviceToHost));
+            check("MoE_DYN IQ3_XXS/IQ3_S (dir T=5)", ref, got_dir, 0.9980, 0.0, 0.0);
+
+            // Grouped prefill dynamic MoE
+            qwen4::launch_moe_prefill_grouped_dyn(gt, dt, d_wg.ptr, d_wu.ptr, d_wd.ptr,
+                d_xmq8.as<qwen4::BlockQ8_1>(), d_ids.as<int32_t>(), d_ews.as<float>(),
+                d_sh.as<float>(), d_act.as<qwen4::BlockQ8_1>(), d_out.as<float>(),
+                d_cnt.as<int32_t>(), d_off.as<int32_t>(), d_gsl.as<int32_t>(),
+                M_ff, H_m, n_exp, n_used, Tm, stream);
+            std::vector<float> got_grp((size_t)Tm * H_m);
+            HIP_CHECK(hipMemcpy(got_grp.data(), d_out.ptr, d_out.bytes, hipMemcpyDeviceToHost));
+            check("MoE_DYN IQ3_XXS/IQ3_S (grp T=5)", ref, got_grp, 0.9980, 0.0, 0.0);
+
+            // Pointer-table cached dynamic MoE
+            std::vector<const void *> hg(Tm * n_used), hu(Tm * n_used), hd(Tm * n_used);
+            for (int i = 0; i < Tm * n_used; ++i) {
+                hg[i] = d_wg.as<uint8_t>() + (size_t)h_ids[i] * g_eb;
+                hu[i] = d_wu.as<uint8_t>() + (size_t)h_ids[i] * g_eb;
+                hd[i] = d_wd.as<uint8_t>() + (size_t)h_ids[i] * d_eb;
+            }
+            qwen4::DeviceBuffer d_pg(hg.size() * sizeof(void *)), d_pu(hu.size() * sizeof(void *)), d_pd(hd.size() * sizeof(void *));
+            HIP_CHECK(hipMemcpy(d_pg.ptr, hg.data(), d_pg.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_pu.ptr, hu.data(), d_pu.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_pd.ptr, hd.data(), d_pd.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_moe_swiglu_q8_ptrs_dyn(gt, d_pg.as<const void *>(), d_pu.as<const void *>(),
+                d_xmq8.as<qwen4::BlockQ8_1>(), d_act.as<qwen4::BlockQ8_1>(), M_ff, H_m, n_used, Tm, stream);
+            qwen4::launch_moe_down_reduce_ptrs_dyn(dt, d_pd.as<const void *>(), d_act.as<qwen4::BlockQ8_1>(),
+                d_ews.as<float>(), d_sh.as<float>(), d_out.as<float>(), H_m, M_ff, n_used, Tm, stream);
+            std::vector<float> got_ptr((size_t)Tm * H_m);
+            HIP_CHECK(hipMemcpy(got_ptr.data(), d_out.ptr, d_out.bytes, hipMemcpyDeviceToHost));
+            check("MoE_DYN IQ3_XXS/IQ3_S (ptr T=5)", ref, got_ptr, 0.9980, 0.0, 0.0);
+        }
     }
 
     HIP_CHECK(hipStreamDestroy(stream));

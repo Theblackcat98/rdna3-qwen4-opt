@@ -60,12 +60,19 @@ inline TypeInfo ggml_type_info(GgmlType t) {
         case GgmlType::Q3_K:   return {"Q3_K",  256, 110};
         case GgmlType::Q4_K:   return {"Q4_K",  256, 144};
         case GgmlType::Q5_K:   return {"Q5_K",  256, 176};
-        case GgmlType::Q6_K:   return {"Q6_K",  256, 210};
-        case GgmlType::Q8_K:   return {"Q8_K",  256, 292};
-        case GgmlType::IQ4_NL: return {"IQ4_NL", 32,  18};
-        case GgmlType::IQ4_XS: return {"IQ4_XS",256, 136};
-        case GgmlType::I32:    return {"I32",     1,   4};
-        default:               return {"UNKNOWN", 1,   0};
+        case GgmlType::Q6_K:    return {"Q6_K",   256, 210};
+        case GgmlType::Q8_K:    return {"Q8_K",   256, 292};
+        case GgmlType::IQ2_XXS: return {"IQ2_XXS",256,  66};
+        case GgmlType::IQ2_XS:  return {"IQ2_XS", 256,  74};
+        case GgmlType::IQ3_XXS: return {"IQ3_XXS",256,  98};
+        case GgmlType::IQ1_S:   return {"IQ1_S",  256,  50};
+        case GgmlType::IQ4_NL:  return {"IQ4_NL",  32,  18};
+        case GgmlType::IQ3_S:   return {"IQ3_S",  256, 110};
+        case GgmlType::IQ2_S:   return {"IQ2_S",  256,  82};
+        case GgmlType::IQ4_XS:  return {"IQ4_XS", 256, 136};
+        case GgmlType::IQ1_M:   return {"IQ1_M",  256,  56};
+        case GgmlType::I32:     return {"I32",      1,   4};
+        default:                return {"UNKNOWN",  1,   0};
     }
 }
 
@@ -86,6 +93,13 @@ struct BlockQ4_0 {
 };
 static_assert(sizeof(BlockQ4_0) == 18);
 
+struct BlockQ5_0 {
+    uint16_t d;      // fp16 scale
+    uint8_t  qh[4];  // 32 x 1-bit high bits
+    uint8_t  qs[16]; // 32 x 4-bit low nibbles
+};
+static_assert(sizeof(BlockQ5_0) == 22);
+
 struct BlockQ8_0 {
     uint16_t d;      // fp16 scale
     int8_t   qs[32]; // 32 x int8
@@ -98,6 +112,37 @@ struct BlockQ8_1 {
     int8_t   qs[32]; // 32 x int8
 };
 static_assert(sizeof(BlockQ8_1) == 36);
+
+struct BlockQ2_K {
+    uint8_t  scales[16]; // 16 x (4-bit scale | 4-bit min)
+    uint8_t  qs[64];     // 256 x 2-bit quants
+    uint16_t d;          // fp16 super-block scale
+    uint16_t dmin;       // fp16 super-block min
+};
+static_assert(sizeof(BlockQ2_K) == 84);
+
+struct BlockQ3_K {
+    uint8_t  hmask[32];  // 256 x 1-bit high bits
+    uint8_t  qs[64];     // 256 x 2-bit low bits
+    uint8_t  scales[12]; // 16 x 6-bit scales
+    uint16_t d;          // fp16 super-block scale
+};
+static_assert(sizeof(BlockQ3_K) == 110);
+
+struct BlockIQ3_XXS {
+    uint16_t d;          // fp16 super-block scale
+    uint8_t  qs[96];     // [0..63] grid indices, [64..95] 8 x uint32 (4x7-bit signs + 4-bit scale)
+};
+static_assert(sizeof(BlockIQ3_XXS) == 98);
+
+struct BlockIQ3_S {
+    uint16_t d;          // fp16 super-block scale
+    uint8_t  qs[64];     // 64 x 8-bit low grid indices
+    uint8_t  qh[8];      // 64 x 1-bit high grid indices
+    uint8_t  signs[32];  // 256 x 1-bit signs
+    uint8_t  scales[4];  // 8 x 4-bit scales
+};
+static_assert(sizeof(BlockIQ3_S) == 110);
 
 struct BlockIQ4_NL {
     uint16_t d;      // fp16 scale
