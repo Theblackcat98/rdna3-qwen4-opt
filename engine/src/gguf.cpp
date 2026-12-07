@@ -177,47 +177,9 @@ void GgufModelFile::parse_shard(int shard_idx, const std::string & path) {
         sh.mmap_base = nullptr;
         throw std::runtime_error("mmap failed: " + path);
     }
-    // Shard 2 holds 10.7 GiB PLE n-gram table accessed by random hash rows.
-    // If the host has abundant free RAM (>= file_size + 8 GiB), sequentially pre-fault
-    // Shard 2 into Linux page cache & PTEs so random n-gram gathers never stall on 4 KiB
-    // NVMe page faults (~1.5-5 ms/verify saved on real-world prose/chat!), then switch to MADV_RANDOM!
+    // Defer Shard 2 PLE pre-faulting until finalize_post_load_page_cache() (after dead Shard 0
+    // weights are dropped from OS page cache, preventing Linux page reclaim from evicting PLE!).
     if (shard_idx > 0) {
-        size_t mem_avail_bytes = 0;
-        {
-            std::ifstream mi("/proc/meminfo");
-            std::string k;
-            size_t kb = 0;
-            while (mi >> k >> kb) {
-                if (k == "MemAvailable:") { mem_avail_bytes = kb * 1024ULL; break; }
-                mi.ignore(256, '\n');
-            }
-        }
-        const size_t min_headroom = 8ULL * 1024 * 1024 * 1024;
-        if (mem_avail_bytes >= sh.file_size + min_headroom) {
-            (void)madvise(sh.mmap_base, sh.file_size, MADV_SEQUENTIAL);
-            const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-            const size_t n_threads = 4;
-            const uint8_t * base = reinterpret_cast<const uint8_t *>(sh.mmap_base);
-            std::vector<std::thread> workers;
-            workers.reserve(n_threads);
-            std::atomic<uint64_t> sink{0};
-            for (size_t tid = 0; tid < n_threads; ++tid) {
-                const size_t s0 = (sh.file_size * tid) / n_threads;
-                const size_t s1 = (sh.file_size * (tid + 1)) / n_threads;
-                workers.emplace_back([&, s0, s1]() {
-                    // Use pread in 4 MiB sequential chunks if pages are cold, then touch PTEs
-                    uint64_t acc = 0;
-                    const size_t step = pg;
-                    const size_t start = (s0 + step - 1) & ~(step - 1);
-                    for (size_t off = start; off < s1; off += step) {
-                        acc += base[off];
-                    }
-                    sink.fetch_add(acc, std::memory_order_relaxed);
-                });
-            }
-            for (auto & w : workers) w.join();
-            (void)sink.load();
-        }
         (void)madvise(sh.mmap_base, sh.file_size, MADV_RANDOM);
     }
 
@@ -394,6 +356,67 @@ const GgufTensorInfo & GgufModelFile::require_tensor(const std::string & name) c
 const void * GgufModelFile::tensor_data(const GgufTensorInfo & info) const {
     const auto & sh = shards_.at(info.shard_idx);
     return reinterpret_cast<const uint8_t *>(sh.mmap_base) + info.data_offs;
+}
+
+void GgufModelFile::finalize_post_load_page_cache() {
+    if (shards_.empty()) return;
+    // 1. Release Shard 0 bulk weights (~22 GiB) from OS page cache now that VRAM + pinned slabs hold them!
+    if (shards_[0].fd >= 0) {
+        (void)posix_fadvise(shards_[0].fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+    if (shards_[0].mmap_base && shards_[0].file_size > 0) {
+        (void)madvise(shards_[0].mmap_base, shards_[0].file_size, MADV_DONTNEED);
+    }
+
+    auto touch_range = [](const void * ptr, size_t nbytes) {
+        if (!ptr || nbytes == 0) return;
+        const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+        const auto * base = reinterpret_cast<const uint8_t *>(ptr);
+        const size_t n_threads = 4;
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        std::atomic<uint64_t> sink{0};
+        for (size_t tid = 0; tid < n_threads; ++tid) {
+            const size_t s0 = (nbytes * tid) / n_threads;
+            const size_t s1 = (nbytes * (tid + 1)) / n_threads;
+            workers.emplace_back([&, s0, s1]() {
+                uint64_t acc = 0;
+                const size_t start = (s0 + pg - 1) & ~(pg - 1);
+                for (size_t off = start; off < s1; off += pg) {
+                    acc += base[off];
+                }
+                sink.fetch_add(acc, std::memory_order_relaxed);
+            });
+        }
+        for (auto & w : workers) w.join();
+        (void)sink.load();
+    };
+
+    // 2. Re-warm ONLY token_embd.weight (~410 MiB) from Shard 0
+    if (const auto * tok = find_tensor("token_embd.weight")) {
+        touch_range(tensor_data(*tok), tok->nbytes);
+    }
+
+    // 3. Pre-fault Shard 2 PLE n-gram table (~10.7 GiB) if host has ample free RAM (>= file_size + 6 GiB)
+    for (size_t si = 1; si < shards_.size(); ++si) {
+        auto & sh = shards_[si];
+        size_t mem_avail_bytes = 0;
+        {
+            std::ifstream mi("/proc/meminfo");
+            std::string k;
+            size_t kb = 0;
+            while (mi >> k >> kb) {
+                if (k == "MemAvailable:") { mem_avail_bytes = kb * 1024ULL; break; }
+                mi.ignore(256, '\n');
+            }
+        }
+        const size_t min_headroom = 6ULL * 1024 * 1024 * 1024;
+        if (mem_avail_bytes >= sh.file_size + min_headroom) {
+            (void)madvise(sh.mmap_base, sh.file_size, MADV_SEQUENTIAL);
+            touch_range(sh.mmap_base, sh.file_size);
+        }
+        (void)madvise(sh.mmap_base, sh.file_size, MADV_RANDOM);
+    }
 }
 
 } // namespace qwen4

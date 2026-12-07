@@ -946,6 +946,128 @@ void kernel_moe_down_reduce_dyn(
     }
 }
 
+template <GgmlType QT>
+__global__ __launch_bounds__(256)
+void kernel_moe_swiglu_q8_table_dyn(
+    const uint8_t * const * __restrict__ slab_table,
+    size_t up_off_bytes,
+    const BlockQ8_1 * __restrict__ X,
+    const int32_t * __restrict__ expert_ids,
+    BlockQ8_1 * __restrict__ act_q8_out,
+    const uint32_t * __restrict__ iq3xxs_grid,
+    const uint32_t * __restrict__ iq3s_grid,
+    int M, int K, int n_used, int T, size_t row_bytes)
+{
+    __shared__ float s_out[8][32];
+    const int slot_global = blockIdx.y;
+    const int total_slots = T * n_used;
+    const int eid = expert_ids[slot_global];
+    if (eid < 0) return;
+
+    int match_slots[8];
+    int match_toks[8];
+    int n_match = 0;
+    if (T <= 8) {
+        for (int s = 0; s < slot_global; ++s) {
+            if (expert_ids[s] == eid) return;
+        }
+        for (int s = slot_global; s < total_slots && n_match < 8; ++s) {
+            if (expert_ids[s] == eid) {
+                match_slots[n_match] = s;
+                match_toks[n_match]  = s / n_used;
+                ++n_match;
+            }
+        }
+    } else {
+        match_slots[0] = slot_global;
+        match_toks[0]  = slot_global / n_used;
+        n_match = 1;
+    }
+    const uint8_t * base   = slab_table[eid];
+    const uint8_t * wg_exp = base;
+    const uint8_t * wu_exp = base + up_off_bytes;
+
+    const int out_blk = blockIdx.x;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int nb256   = K >> 8;
+    const int nb_q8   = K >> 5;
+    const int nb_out  = M >> 5;
+
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        const int r_loc = r_it * 8 + wave_id;
+        const int row   = out_blk * 32 + r_loc;
+        const uint8_t * wg = wg_exp + (size_t)row * row_bytes;
+        const uint8_t * wu = wu_exp + (size_t)row * row_bytes;
+        float ag[8], au[8];
+        for (int m = 0; m < n_match; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+
+        for (int b = 0; b < nb256; ++b) {
+            for (int m = 0; m < n_match; ++m) {
+                const BlockQ8_1 * xb = X + (size_t)match_toks[m] * nb_q8 + b * 8;
+                ag[m] += dot_256_lane<QT>(wg, b, xb, lane, iq3xxs_grid, iq3s_grid);
+                au[m] += dot_256_lane<QT>(wu, b, xb, lane, iq3xxs_grid, iq3s_grid);
+            }
+        }
+        for (int m = 0; m < n_match; ++m) {
+            const float sg = warp_sum32(ag[m]);
+            const float su = warp_sum32(au[m]);
+            if (lane == 0) s_out[m][r_loc] = silu_f32(sg) * su;
+        }
+    }
+    __syncthreads();
+
+    if (wave_id < n_match) {
+        const float v = s_out[wave_id][lane];
+        wave32_store_q8_1(v, act_q8_out + (size_t)match_slots[wave_id] * nb_out + out_blk, lane);
+    }
+}
+
+template <GgmlType QT>
+__global__ __launch_bounds__(128)
+void kernel_moe_down_reduce_table_dyn(
+    const uint8_t * const * __restrict__ slab_table,
+    size_t down_off_bytes,
+    const BlockQ8_1 * __restrict__ act_q8,
+    const int32_t * __restrict__ expert_ids,
+    const float * __restrict__ expert_weights,
+    const float * __restrict__ shared_out,
+    float * __restrict__ out,
+    const uint32_t * __restrict__ iq3xxs_grid,
+    const uint32_t * __restrict__ iq3s_grid,
+    int M, int K, int n_used, size_t row_bytes)
+{
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int row     = blockIdx.x * 4 + wave_id;
+    const int tok     = blockIdx.y;
+    if (row >= M) return;
+
+    const int nb256 = K >> 8;
+    const int nb_q8 = K >> 5;
+    float total = 0.0f;
+
+    for (int e = 0; e < n_used; ++e) {
+        const int slot = tok * n_used + e;
+        const int eid = expert_ids[slot];
+        if (eid < 0) continue;
+        const uint8_t * wd = slab_table[eid] + down_off_bytes + (size_t)row * row_bytes;
+        const float wgt = expert_weights[slot];
+        const BlockQ8_1 * xb = act_q8 + (size_t)slot * nb_q8;
+        float acc = 0.0f;
+        for (int b = 0; b < nb256; ++b) {
+            acc += dot_256_lane<QT>(wd, b, xb + b * 8, lane, iq3xxs_grid, iq3s_grid);
+        }
+        total += wgt * warp_sum32(acc);
+    }
+
+    if (lane == 0) {
+        if (shared_out) total += shared_out[(size_t)tok * M + row];
+        out[(size_t)tok * M + row] = total;
+    }
+}
+
 // ============================================================================
 // 4. Universal Expert-Grouped MoE Prefill (ANY Gate/Up + Down quant combination!)
 // ============================================================================
@@ -1399,6 +1521,50 @@ void launch_moe_prefill_grouped_dyn(
         expert_weights, out, g3x, g3s, H, M_ff, n_used, down_rb, down_eb)
     DISPATCH_DYN_QT(down_type, RUN_GRP_DN)
     #undef RUN_GRP_DN
+}
+
+void launch_moe_swiglu_q8_table_dyn(
+    GgmlType type, const uint8_t * const * slab_table, size_t up_off_bytes,
+    const BlockQ8_1 * x, const int32_t * expert_ids,
+    BlockQ8_1 * act_q8_out,
+    int M, int K, int n_used, int T, hipStream_t stream)
+{
+    if (type == GgmlType::IQ4_XS) {
+        launch_moe_iq4_xs_swiglu_q8_table(slab_table, up_off_bytes, x, expert_ids, act_q8_out,
+                                          M, K, n_used, T, stream);
+        return;
+    }
+    g_dyn_tables.ensure();
+    const size_t rb  = ggml_row_bytes(type, (uint64_t)K);
+    const auto * g3x = g_dyn_tables.d_iq3xxs_grid.as<uint32_t>();
+    const auto * g3s = g_dyn_tables.d_iq3s_grid.as<uint32_t>();
+    dim3 grid(M / 32, n_used * T), block(256);
+    #define RUN_MOE_TGU(QT) hipLaunchKernelGGL((kernel_moe_swiglu_q8_table_dyn<QT>), grid, block, 0, stream, \
+        slab_table, up_off_bytes, x, expert_ids, act_q8_out, g3x, g3s, M, K, n_used, T, rb)
+    DISPATCH_DYN_QT(type, RUN_MOE_TGU)
+    #undef RUN_MOE_TGU
+}
+
+void launch_moe_down_reduce_table_dyn(
+    GgmlType type, const uint8_t * const * slab_table, size_t down_off_bytes,
+    const BlockQ8_1 * act_q8, const int32_t * expert_ids,
+    const float * expert_weights, const float * shared_out, float * out,
+    int M, int K, int n_used, int T, hipStream_t stream)
+{
+    if (type == GgmlType::Q4_K) {
+        launch_moe_q4_k_down_reduce_table(slab_table, down_off_bytes, act_q8, expert_ids,
+                                          expert_weights, shared_out, out, M, K, n_used, T, stream);
+        return;
+    }
+    g_dyn_tables.ensure();
+    const size_t rb  = ggml_row_bytes(type, (uint64_t)K);
+    const auto * g3x = g_dyn_tables.d_iq3xxs_grid.as<uint32_t>();
+    const auto * g3s = g_dyn_tables.d_iq3s_grid.as<uint32_t>();
+    dim3 grid((M + 3) / 4, T), block(128);
+    #define RUN_MOE_TDN(QT) hipLaunchKernelGGL((kernel_moe_down_reduce_table_dyn<QT>), grid, block, 0, stream, \
+        slab_table, down_off_bytes, act_q8, expert_ids, expert_weights, shared_out, out, g3x, g3s, M, K, n_used, rb)
+    DISPATCH_DYN_QT(type, RUN_MOE_TDN)
+    #undef RUN_MOE_TDN
 }
 
 } // namespace qwen4

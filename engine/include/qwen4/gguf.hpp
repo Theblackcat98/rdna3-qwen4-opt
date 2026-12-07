@@ -66,6 +66,10 @@ public:
 
     size_t num_shards() const { return shards_.size(); }
 
+    // Drop dead Shard 0 bulk weight pages (~22 GiB) from Linux page cache after VRAM/pinned upload,
+    // then pre-fault ONLY token_embd (~410 MiB) + Shard 2 PLE (~10.7 GiB) so random PLE gathers = 0.02 ms!
+    void finalize_post_load_page_cache();
+
 private:
     void parse_shard(int shard_idx, const std::string & path);
 

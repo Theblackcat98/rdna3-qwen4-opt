@@ -213,11 +213,11 @@ private:
         GgmlType     shexp_gate_type   = GgmlType::Q8_0;
         GgmlType     shexp_down_type   = GgmlType::Q8_0;
 
-        // MoE Experts: EITHER GPU resident OR contiguous 1-DMA pinned host slabs [256][gate|up|down]
+        // MoE Experts: EITHER GPU resident OR contiguous Non-Coherent Zero-Copy host slabs [256][gate|up|down]
         DeviceBuffer ffn_gate_exps_gpu;
         DeviceBuffer ffn_up_exps_gpu;
         DeviceBuffer ffn_down_exps_gpu;
-        PinnedBuffer ffn_exps_slab_host;
+        NonCoherentPinnedBuffer ffn_exps_slab_host;
         GgmlType     moe_gate_type     = GgmlType::IQ4_XS;
         GgmlType     moe_down_type     = GgmlType::Q4_K;
         size_t       gate_exp_bytes    = 0;
@@ -252,9 +252,10 @@ private:
         DeviceBuffer k_pooled_d; // [max_ctx/4] FP16 scales (128 KiB/layer @ 256K)
     };
 
-    // GPU MoE LRU Cache for non-resident layers (1 contiguous dynamically-sized slab per slot -> 1 DMA/miss!)
+    // GPU MoE Frequency-Guarded LRU Cache for non-resident layers (Single-Graph VRAM Table + Zero-Copy Fallback!)
     struct MoeLruCache {
         int n_slots = 0;
+        int filled_slots = 0;
         size_t slab_bytes = 0; // max(gate+up+down) across non-resident layers (aligned to 256 B)
 
         DeviceBuffer d_slab_pool;  // [n_slots][slab_bytes]
@@ -267,11 +268,15 @@ private:
 
         // Direct lookup: layer [0..39] x expert [0..255] -> slot index or -1
         int32_t lookup[40][256];
+        // 2-hit admission filter: prevents 1-shot cold experts from evicting hot working set
+        uint8_t miss_seen[40][256];
 
         void init(int slots, size_t max_slab_bytes);
         void reset();
-        void invalidate_range(int start_slot, int count);
-        int  find_or_evict(int layer, int expert, bool & was_hit);
+        void invalidate_range(int start_slot, int count, const std::function<void(int, int)> & on_evict = nullptr);
+        bool is_cached(int layer, int expert) const { return lookup[layer][expert] >= 0; }
+        void touch_hit(int layer, int expert);
+        int  allocate_or_evict(int layer, int expert, int & out_evicted_layer, int & out_evicted_expert);
     };
 
     // Internal helpers
@@ -286,13 +291,14 @@ private:
         const DeviceBuffer & w_up, GgmlType up_type,
         bool has_inject, int T);
     void run_layer(int il, int pos0, int T, bool is_mtp_layer = false,
-                   const int32_t * d_pos0 = nullptr, bool save_snaps = false);
+                   const int32_t * d_pos0 = nullptr, bool save_snaps = false,
+                   bool record_router_trace = false);
     void run_layer_pre_router(int il, int pos0, int T, const int32_t * d_pos0, bool save_snaps,
-                              bool copy_router_d2h = true);
+                              bool record_router_trace = false);
     void run_layer_shexp(int il, int T);
-    void run_layer_post_moe(int il, int T);
-    void run_cached_moe_dma(int il, int T);
-    void run_cached_moe(int il, int T, bool router_already_copied = false);
+    void init_exp_slab_ptr_table();
+    void wait_pending_dma_on_stream();
+    void promote_cached_experts_async(int max_promotes);
     void prefetch_moe_layer_async(int il, int buf_idx);
     void prefill_mtp_chunk(int pos0, int chunk);
     int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
@@ -308,11 +314,13 @@ private:
     EngineStats   stats_;
     hipStream_t   stream_     = nullptr;
     hipStream_t   dma_stream_ = nullptr;
-    hipEvent_t    ev_router_  = nullptr;
-    hipEvent_t    ev_dma_     = nullptr;
+    hipEvent_t    ev_trunk_done_     = nullptr;
+    hipEvent_t    ev_dma_            = nullptr;
     hipEvent_t    ev_prefill_start_  = nullptr;
     hipEvent_t    ev_prefill_dma_[2] = {};
     hipEvent_t    ev_prefill_use_[2] = {};
+    bool          dma_pending_       = false;
+    int           last_cached_trace_T_ = 0;
 
     // Host mmap pointers for embeddings (zero VRAM cost, ANY GGML quant!)
     const void * h_tok_embd_      = nullptr;
@@ -354,14 +362,14 @@ private:
     DeviceBuffer          d_pos0_mtp_;      // [1] int32_t (for blk.40 MTP hipGraph!)
     DeviceBuffer          d_prefill_h_prev_;// [8192] F32 (cross-chunk carryover for MTP prefill!)
 
-    // Captured hipGraphs for all resident trunk layers blk.0..n_res-1 (indexed by T=1..8)
-    hipGraphExec_t        resident_graphs_[9] = {};
-    bool                  resident_graph_ready_[9] = {};
-    // Captured hipGraphs for cached trunk layers blk.n_res..39 (pre-router, shexp, post-MoE)
-    hipGraphExec_t        cached_pre_graphs_[40][9]   = {};
-    hipGraphExec_t        cached_shexp_graphs_[40][9] = {};
-    hipGraphExec_t        cached_post_graphs_[40][9]  = {};
-    bool                  cached_graph_ready_[40][9]  = {};
+    // 2-Graph Overlapped Trunk Execution:
+    //   trunk_res_graphs_[T]       : hc_init + blk.0..n_res-1 (runs concurrently with dma_stream_ promotion!)
+    //   wait ev_dma_               : 0.00 ms because dma_stream_ had blk.40 + blk.0..n_res-1 (~6-8 ms overlap!)
+    //   trunk_tail_graphs_[T][mode]: blk.n_res..39 + d_h_nextn_ + output_hc + 248K LM head
+    hipGraphExec_t        trunk_res_graphs_[9]     = {};
+    bool                  trunk_res_ready_[9]      = {};
+    hipGraphExec_t        trunk_tail_graphs_[9][3] = {};
+    bool                  trunk_tail_ready_[9][3]  = {};
     // Captured hipGraphs for blk.40 MTP draft steps ([0:A->B, 1:B->A][0:fused-argmax, 1:full-logits])
     hipGraphExec_t        mtp_graphs_[2][2] = {};
     bool                  mtp_graph_ready_[2][2] = {};
@@ -377,10 +385,9 @@ private:
 
     PinnedBuffer h_emb_pin_;       // [kPrefillT, 2048] F32
     PinnedBuffer h_ple_pin_;       // [kPrefillT, 2048] F32
-    CoherentPinnedBuffer h_router_ids_coh_;  // [kCachedPtrStride] int32_t (GPU writes directly!)
-    CoherentPinnedBuffer h_router_flag_coh_; // [1] uint32_t (system-scope release atomic counter!)
-    CoherentPinnedBuffer h_exp_ptrs_coh_;    // [40][3 * kCachedPtrStride] void* (zero-copy per-layer ptr table!)
-    uint32_t router_poll_seq_ = 0;
+    CoherentPinnedBuffer h_router_trace_coh_; // [40][kMaxT * 8] int32_t (10 KiB: GPU records cached-layer IDs inside single graph!)
+    PinnedBuffer         h_exp_slab_ptrs_pin_;// [40][256] const uint8_t* (80 KiB host shadow of VRAM slab pointer table)
+    DeviceBuffer         d_exp_slab_ptrs_;    // [40][256] const uint8_t* (80 KiB VRAM: cache slot OR Non-Coherent Zero-Copy host slab!)
     CoherentPinnedBuffer h_argmax_coh_;      // [kMaxT] int32_t (direct coherent argmax winner!)
     CoherentPinnedBuffer h_argmax_flag_coh_; // [1] uint32_t (zero-syscall argmax completion counter!)
     uint32_t argmax_poll_seq_ = 0;

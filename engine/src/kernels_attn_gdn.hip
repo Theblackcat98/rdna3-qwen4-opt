@@ -35,18 +35,21 @@ __device__ __forceinline__ uint16_t f32_to_bf16(float f) {
     return (uint16_t)(u >> 16);
 }
 
-__device__ __forceinline__ float4 load_bf16x4(const uint2 & v) {
-    return make_float4(
-        bf16_to_f32((uint16_t)(v.x & 0xFFFFu)),
-        bf16_to_f32((uint16_t)(v.x >> 16)),
-        bf16_to_f32((uint16_t)(v.y & 0xFFFFu)),
-        bf16_to_f32((uint16_t)(v.y >> 16)));
+__device__ __forceinline__ float4 load_fp16x4(const uint2 & v) {
+    __half2 h0, h1;
+    memcpy(&h0, &v.x, sizeof(h0));
+    memcpy(&h1, &v.y, sizeof(h1));
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
-__device__ __forceinline__ uint2 pack_bf16x4(const float4 & f) {
+__device__ __forceinline__ uint2 pack_fp16x4(const float4 & f) {
+    const __half2 h0 = __float22half2_rn(make_float2(f.x, f.y));
+    const __half2 h1 = __float22half2_rn(make_float2(f.z, f.w));
     uint2 r;
-    r.x = (uint32_t)f32_to_bf16(f.x) | ((uint32_t)f32_to_bf16(f.y) << 16);
-    r.y = (uint32_t)f32_to_bf16(f.z) | ((uint32_t)f32_to_bf16(f.w) << 16);
+    memcpy(&r.x, &h0, sizeof(h0));
+    memcpy(&r.y, &h1, sizeof(h1));
     return r;
 }
 
@@ -334,7 +337,7 @@ void kernel_gdn_delta_step_128wg_bf16(
     float4 S_reg[8];
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        S_reg[r] = load_bf16x4(S_head[(j_base + r) * 32 + lane]);
+        S_reg[r] = load_fp16x4(S_head[(j_base + r) * 32 + lane]);
     }
 
     const float dt_b = ssm_dt[h];
@@ -380,7 +383,7 @@ void kernel_gdn_delta_step_128wg_bf16(
                 ssm_ring + ((size_t)oslot * 32 + h) * 128 * 128);
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                S_dst[(j_base + r) * 32 + lane] = pack_bf16x4(S_reg[r]);
+                S_dst[(j_base + r) * 32 + lane] = pack_fp16x4(S_reg[r]);
             }
         }
     }
@@ -388,7 +391,7 @@ void kernel_gdn_delta_step_128wg_bf16(
     if (!d_state_slots) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            S_head[(j_base + r) * 32 + lane] = pack_bf16x4(S_reg[r]);
+            S_head[(j_base + r) * 32 + lane] = pack_fp16x4(S_reg[r]);
         }
     }
 }

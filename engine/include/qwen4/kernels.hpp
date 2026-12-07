@@ -261,6 +261,32 @@ void launch_moe_q4_k_down_reduce_ptrs(
     const float * expert_weights, const float * shared_out, float * out,
     int M, int K, int n_used, int T, hipStream_t stream);
 
+// VRAM-table-indexed MoE kernels for Single-Graph Zero-Copy / VRAM-cache layers!
+//   slab_table: [256] const uint8_t* in VRAM (VRAM cache slot OR Non-Coherent Zero-Copy host slab)
+void launch_moe_iq4_xs_swiglu_q8_table(
+    const uint8_t * const * slab_table, size_t up_off_bytes,
+    const BlockQ8_1 * x, const int32_t * expert_ids,
+    BlockQ8_1 * act_q8_out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_q4_k_down_reduce_table(
+    const uint8_t * const * slab_table, size_t down_off_bytes,
+    const BlockQ8_1 * act_q8, const int32_t * expert_ids,
+    const float * expert_weights, const float * shared_out, float * out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_swiglu_q8_table_dyn(
+    GgmlType type, const uint8_t * const * slab_table, size_t up_off_bytes,
+    const BlockQ8_1 * x, const int32_t * expert_ids,
+    BlockQ8_1 * act_q8_out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_down_reduce_table_dyn(
+    GgmlType type, const uint8_t * const * slab_table, size_t down_off_bytes,
+    const BlockQ8_1 * act_q8, const int32_t * expert_ids,
+    const float * expert_weights, const float * shared_out, float * out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
 // ============================================================================
 // Qwen4 Sequence Mixers: GDN (30 layers), QSA + Lightning Indexer (10+1), PLE (Layer 1)
 // ============================================================================
