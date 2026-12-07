@@ -41,6 +41,7 @@ int main(int argc, char ** argv) {
         else if (a == "--profile" && i + 1 < argc) do_profile = (std::atoi(argv[++i]) != 0);
         else if (a == "--prefill-bench") do_prefill_bench = true;
         else if (a == "--vram-margin" && i + 1 < argc) opts.vram_margin_mib = (size_t)std::atoi(argv[++i]);
+        else if (a == "--force-res" && i + 1 < argc) opts.force_resident_moe = std::atoi(argv[++i]);
         else if (a == "--workload" && i + 1 < argc) workload = argv[++i];
     }
 
@@ -164,10 +165,21 @@ int main(int argc, char ** argv) {
                 const auto & p = engine.profile();
                 const double n_v = std::max<double>(1.0, (double)p.trunk_calls);
                 const double n_m = std::max<double>(1.0, (double)p.mtp_calls);
-                std::printf("  Profile per verify (T=%d): resident=%.2f ms | cached=%.2f ms | head=%.2f ms | cpu=%.2f ms | %s=%.2f ms (x%d)\n",
-                            n_draft + 1, p.resident_ms / n_v, p.cached_ms / n_v, p.head_ms / n_v,
-                            p.cpu_gather_ms / n_v, engine.has_dflash2() ? "dflash2" : "mtp_step",
-                            p.mtp_draft_ms / n_m, engine.has_dflash2() ? 1 : n_draft);
+                std::printf("  Profile per verify (T=%d): resident=%.2f ms | cached=%.2f ms (pre+poll=%.2f dma_wait=%.2f post=%.2f) | head=%.2f ms | cpu=%.2f ms | %s=%.2f ms (x%d) | rollback=%.2f ms\n",
+                            n_draft + 1, p.resident_ms / n_v, p.cached_ms / n_v,
+                            p.cached_pre_ms / n_v, p.cached_dma_ms / n_v, p.cached_post_ms / n_v,
+                            p.head_ms / n_v, p.cpu_gather_ms / n_v,
+                            engine.has_dflash2() ? "dflash2" : "mtp_step",
+                            p.mtp_draft_ms / n_m, engine.has_dflash2() ? 1 : n_draft,
+                            p.rollback_ms / n_v);
+                if (opts.force_resident_moe == 0) {
+                    std::printf("  Per-layer hit rates:");
+                    for (int il = 0; il < 40; ++il) {
+                        uint64_t tot = p.layer_hits[il] + p.layer_misses[il];
+                        if (tot) std::printf(" L%d=%.0f%%", il, 100.0 * p.layer_hits[il] / tot);
+                    }
+                    std::printf("\n");
+                }
             }
         }
     };

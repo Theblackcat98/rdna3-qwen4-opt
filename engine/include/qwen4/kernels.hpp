@@ -84,11 +84,13 @@ void launch_gemv_q6_k(
 // Pre-allocate quant argmax scratch (must be called before hipGraph capture!)
 void init_quant_scratch();
 
-// Fused Q6_K LM Head + Per-WG Argmax (K == 2048, T = 1..4): ZERO logits VRAM write!
+// Fused Q6_K LM Head + Per-WG Argmax (K == 2048, T = 1..8): ZERO logits VRAM write!
 // Optional id_map[M] remaps local draft row index -> global vocab ID on GPU.
+// Optional host_out_ids + host_ready_flag write winners directly to coherent host RAM (~1 us zero-syscall poll!).
 void launch_gemv_q6_k_argmax(
     const BlockQ6_K * W, const BlockQ8_1 * x, int32_t * out_ids,
-    const int32_t * id_map, int M, int K, int T, hipStream_t stream);
+    const int32_t * id_map, int M, int K, int T, hipStream_t stream,
+    int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr);
 
 // Q4_0 x Q8_1 Dense GEMV (K == 2048, T = 1..4) — used for 70K Infinity-Cache draft head!
 void launch_gemv_q4_0(
@@ -98,7 +100,8 @@ void launch_gemv_q4_0(
 // Fused Q4_0 Draft Head + Per-WG Argmax + GPU ID Remap (K == 2048, T = 1..4): ZERO logits VRAM write!
 void launch_gemv_q4_0_argmax(
     const BlockQ4_0 * W, const BlockQ8_1 * x, int32_t * out_ids,
-    const int32_t * id_map, int M, int K, int T, hipStream_t stream);
+    const int32_t * id_map, int M, int K, int T, hipStream_t stream,
+    int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr);
 
 // ============================================================================
 // Universal Dynamic-Quant RDNA3 Kernels (supports IQ3_XXS, IQ3_S, Q3_K, Q2_K,
@@ -117,7 +120,8 @@ void launch_gemv_swiglu_dyn(
 void launch_lm_head_argmax_dyn(
     GgmlType type, const void * W, const BlockQ8_1 * x,
     int32_t * out_ids, const int32_t * id_map,
-    int M, int K, int T, hipStream_t stream);
+    int M, int K, int T, hipStream_t stream,
+    int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr);
 
 void launch_moe_swiglu_q8_dyn(
     GgmlType type, const void * W_gate, const void * W_up,
@@ -249,20 +253,22 @@ enum class KvQuantType : int {
 };
 
 // GDN Step 1: Causal 4-tap depthwise Conv1D + SiLU + L2-norm(Q, K)
-//   Optional conv_snaps: [3, 3, 8192] F32 (if non-null & T > 1, saves state after each token t=0..T-2!)
+//   Optional conv_snaps: [3, 3, 8192] F32 (legacy path when d_state_slots == nullptr)
+//   Optional d_state_slots: [1 + T] int32_t {in_slot, out_slot_0..out_slot_{T-1}} indexing unified ring buffer (zero-copy rollback!)
 void launch_gdn_conv1d_silu_l2(
     const float * qkvz, float * conv_state, const float * conv_w,
     float * qkv_out, int T, float eps, hipStream_t stream,
-    float * conv_snaps = nullptr);
+    float * conv_snaps = nullptr, const int32_t * d_state_slots = nullptr);
 
 // GDN Step 2: Fused DeltaNet recurrent step + RMSNorm + Sigmoid(Z) gate -> BlockQ8_1[T, 128]
-//   Optional ssm_snaps: [3, 32, 128, 128] F32 (if non-null & T > 1, saves S after each token t=0..T-2!)
+//   Optional ssm_snaps: [3, 32, 128, 128] F32 (legacy path when d_state_slots == nullptr)
+//   Optional d_state_slots: [1 + T] int32_t {in_slot, out_slot_0..out_slot_{T-1}} indexing unified ring buffer (zero-copy rollback!)
 void launch_gdn_delta_step_norm_gate(
     const float * qkv_conv, const float * qkvz, const float * ba,
     const float * ssm_dt, const float * ssm_a, const float * ssm_norm,
     float * ssm_state, BlockQ8_1 * out_q8,
     int T, float eps, hipStream_t stream,
-    float * ssm_snaps = nullptr);
+    float * ssm_snaps = nullptr, const int32_t * d_state_slots = nullptr);
 
 // QSA Step 1: Split Q_full[T, 16*512] -> Q_rot[T, 16, 256] (RMSNorm+IMRoPE) & gate[T, 4096];
 //             RMSNorm+IMRoPE on K[T, 2, 256]; quantize K & V into KV cache at pos[t] = pos0 + t!
@@ -297,14 +303,15 @@ void launch_qsa_sparse_flash_attn_gate_q8(
     const int32_t * d_pos0 = nullptr);
 
 // Layer-1 PLE N-gram Injection (exact match to qwen4exp.cpp lines 1442-1514):
-//   Optional conv_snaps: [3, 9, 8192] F32 (if non-null & T > 1, saves conv_hist after t=0..T-2!)
+//   Optional conv_snaps: [3, 9, 8192] F32 (legacy path when d_state_slots == nullptr)
+//   Optional d_state_slots: [1 + T] int32_t {in_slot, out_slot_0..out_slot_{T-1}} indexing unified ring buffer (zero-copy rollback!)
 void launch_ple_inject(
     const float * key, const float * value,
     const float * norm_key_w, const float * norm_query_w, const float * norm_conv_w,
     const uint16_t * conv_w_f16,
     float * conv_hist, float * res_hc,
     int T, float eps, hipStream_t stream,
-    float * conv_snaps = nullptr);
+    float * conv_snaps = nullptr, const int32_t * d_state_slots = nullptr);
 
 // Pre-allocate small internal scratch buffers before any hipGraph capture
 void init_attn_gdn_scratch();

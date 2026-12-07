@@ -1168,14 +1168,16 @@ void kernel_gemv_q4_0_k2048_lds(
     }
 }
 
-// Stage-2 finalizer for fused LM-head argmax (grid(T), block(256)) + optional GPU vocab ID remap!
+// Stage-2 finalizer for fused LM-head argmax (grid(T), block(256)) + optional GPU vocab ID remap + coherent host wakeup!
 __global__ __launch_bounds__(256)
 void kernel_argmax_part_finalize(
     const float * __restrict__ part_val,
     const int32_t * __restrict__ part_id,
     int32_t * __restrict__ out_ids,
     const int32_t * __restrict__ id_map,
-    int n_parts)
+    int n_parts,
+    int32_t * __restrict__ host_out_ids,
+    uint32_t * __restrict__ host_ready_flag)
 {
     __shared__ float   s_v[8];
     __shared__ int32_t s_i[8];
@@ -1214,7 +1216,13 @@ void kernel_argmax_part_finalize(
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == 0) {
-            out_ids[t] = (id_map != nullptr) ? id_map[bi] : bi;
+            const int32_t win = (id_map != nullptr) ? id_map[bi] : bi;
+            out_ids[t] = win;
+            if (host_out_ids) host_out_ids[t] = win;
+            if (host_ready_flag) {
+                __threadfence_system();
+                __hip_atomic_fetch_add(host_ready_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
         }
     }
 }
@@ -3654,7 +3662,8 @@ void launch_gemv_q6_k(const BlockQ6_K * W, const BlockQ8_1 * x, float * y,
 }
 
 void launch_gemv_q6_k_argmax(const BlockQ6_K * W, const BlockQ8_1 * x, int32_t * out_ids,
-                             const int32_t * id_map, int M, int K, int T, hipStream_t stream) {
+                             const int32_t * id_map, int M, int K, int T, hipStream_t stream,
+                             int32_t * host_out_ids, uint32_t * host_ready_flag) {
     if (K != 2048 || T < 1 || T > 8) throw std::runtime_error("launch_gemv_q6_k_argmax: requires K==2048 and 1<=T<=8");
     g_qargmax_scratch.ensure();
     const int n_parts = (T == 1) ? ((M + 7) / 8) : ((M + 31) / 32);
@@ -3673,7 +3682,7 @@ void launch_gemv_q6_k_argmax(const BlockQ6_K * W, const BlockQ8_1 * x, int32_t *
         default: break;
     }
     hipLaunchKernelGGL(kernel_argmax_part_finalize, dim3(T), dim3(256), 0, stream,
-                       pv, pi, out_ids, id_map, n_parts);
+                       pv, pi, out_ids, id_map, n_parts, host_out_ids, host_ready_flag);
 }
 
 void launch_gemv_q4_0(const BlockQ4_0 * W, const BlockQ8_1 * x, float * y,
@@ -3690,7 +3699,8 @@ void launch_gemv_q4_0(const BlockQ4_0 * W, const BlockQ8_1 * x, float * y,
 }
 
 void launch_gemv_q4_0_argmax(const BlockQ4_0 * W, const BlockQ8_1 * x, int32_t * out_ids,
-                             const int32_t * id_map, int M, int K, int T, hipStream_t stream) {
+                             const int32_t * id_map, int M, int K, int T, hipStream_t stream,
+                             int32_t * host_out_ids, uint32_t * host_ready_flag) {
     if (K != 2048 || T < 1 || T > 4) throw std::runtime_error("launch_gemv_q4_0_argmax: requires K==2048 and 1<=T<=4");
     g_qargmax_scratch.ensure();
     const int n_parts = (M + 7) / 8;
@@ -3705,7 +3715,7 @@ void launch_gemv_q4_0_argmax(const BlockQ4_0 * W, const BlockQ8_1 * x, int32_t *
         default: break;
     }
     hipLaunchKernelGGL(kernel_argmax_part_finalize, dim3(T), dim3(256), 0, stream,
-                       pv, pi, out_ids, id_map, n_parts);
+                       pv, pi, out_ids, id_map, n_parts, host_out_ids, host_ready_flag);
 }
 
 void launch_gemv_q6_k_shortk256(const BlockQ6_K * W, const float * x, float * y,

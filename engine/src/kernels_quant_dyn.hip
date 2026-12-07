@@ -742,7 +742,9 @@ void kernel_argmax_part_finalize_dyn(
     const int32_t * __restrict__ part_id,
     int32_t * __restrict__ out_ids,
     const int32_t * __restrict__ id_map,
-    int n_parts)
+    int n_parts,
+    int32_t * __restrict__ host_out_ids,
+    uint32_t * __restrict__ host_ready_flag)
 {
     __shared__ float   s_v[8];
     __shared__ int32_t s_i[8];
@@ -780,7 +782,15 @@ void kernel_argmax_part_finalize_dyn(
             const int32_t oi = __shfl_xor(bi, off, 32);
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        if (lane == 0) out_ids[t] = (id_map != nullptr) ? id_map[bi] : bi;
+        if (lane == 0) {
+            const int32_t win = (id_map != nullptr) ? id_map[bi] : bi;
+            out_ids[t] = win;
+            if (host_out_ids) host_out_ids[t] = win;
+            if (host_ready_flag) {
+                __threadfence_system();
+                __hip_atomic_fetch_add(host_ready_flag, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+        }
     }
 }
 
@@ -1190,14 +1200,17 @@ void launch_gemv_swiglu_dyn(
 void launch_lm_head_argmax_dyn(
     GgmlType type, const void * W, const BlockQ8_1 * x,
     int32_t * out_ids, const int32_t * id_map,
-    int M, int K, int T, hipStream_t stream)
+    int M, int K, int T, hipStream_t stream,
+    int32_t * host_out_ids, uint32_t * host_ready_flag)
 {
     if (type == GgmlType::Q6_K && K == 2048 && T <= 8) {
-        launch_gemv_q6_k_argmax(static_cast<const BlockQ6_K *>(W), x, out_ids, id_map, M, K, T, stream);
+        launch_gemv_q6_k_argmax(static_cast<const BlockQ6_K *>(W), x, out_ids, id_map, M, K, T, stream,
+                                host_out_ids, host_ready_flag);
         return;
     }
     if (type == GgmlType::Q4_0 && K == 2048 && T <= 4) {
-        launch_gemv_q4_0_argmax(static_cast<const BlockQ4_0 *>(W), x, out_ids, id_map, M, K, T, stream);
+        launch_gemv_q4_0_argmax(static_cast<const BlockQ4_0 *>(W), x, out_ids, id_map, M, K, T, stream,
+                                host_out_ids, host_ready_flag);
         return;
     }
     if (T < 1 || T > 8) throw std::runtime_error("launch_lm_head_argmax_dyn: T must be 1..8");
@@ -1214,7 +1227,7 @@ void launch_lm_head_argmax_dyn(
     DISPATCH_DYN_QT(type, RUN_HEAD_AM)
     #undef RUN_HEAD_AM
     hipLaunchKernelGGL(kernel_argmax_part_finalize_dyn, dim3(T), dim3(256), 0, stream,
-                       pv, pi, out_ids, id_map, n_parts);
+                       pv, pi, out_ids, id_map, n_parts, host_out_ids, host_ready_flag);
 }
 
 void launch_moe_swiglu_q8_dyn(

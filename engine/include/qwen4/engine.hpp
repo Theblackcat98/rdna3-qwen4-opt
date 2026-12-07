@@ -42,12 +42,17 @@ struct EngineStats {
 struct ProfileBreakdown {
     double resident_ms   = 0.0;
     double cached_ms     = 0.0;
+    double cached_pre_ms = 0.0;
+    double cached_dma_ms = 0.0;
+    double cached_post_ms= 0.0;
     double head_ms       = 0.0;
     double cpu_gather_ms = 0.0;
     double mtp_draft_ms  = 0.0;
     double rollback_ms   = 0.0;
     uint64_t trunk_calls = 0;
     uint64_t mtp_calls   = 0;
+    uint64_t layer_hits[40]   = {};
+    uint64_t layer_misses[40] = {};
 };
 
 struct MtpStats {
@@ -235,10 +240,8 @@ private:
     };
 
     struct GdnState {
-        DeviceBuffer conv_state; // [3, 8192] F32
-        DeviceBuffer ssm_state;  // [32, 128, 128] F32
-        DeviceBuffer conv_snaps; // [3, 3, 8192] F32 (for zero-replay T=2..4 MTP rollback!)
-        DeviceBuffer ssm_snaps;  // [3, 32, 128, 128] F32
+        DeviceBuffer conv_ring; // [n_state_slots, 3, 8192] F32 (unified ring: zero-copy O(1) rollback!)
+        DeviceBuffer ssm_ring;  // [n_state_slots, 32, 128, 128] F32
     };
 
     struct QsaCache {
@@ -297,6 +300,7 @@ private:
     void run_dflash2_draft(int32_t anchor_tok, int pos0, int n_draft, float temp,
                            std::mt19937_64 * rng, DFlash2DraftOut & out);
     void restore_recurrent_snapshot(int snap_idx);
+    void poll_argmax_ready(int count);
     void invalidate_graphs();
 
     GgufModelFile gguf_;
@@ -342,10 +346,12 @@ private:
     // Persistent States & Caches
     std::vector<GdnState> gdn_states_;      // indexed by layer 0..39 (non-empty for GDN)
     std::vector<QsaCache> qsa_caches_;      // indexed by layer 0..40 (non-empty for QSA)
-    DeviceBuffer          d_ple_conv_hist_; // [9, 8192] F32
-    DeviceBuffer          d_ple_conv_snaps_;// [n_snaps_, 9, 8192] F32
+    DeviceBuffer          d_ple_conv_ring_; // [n_state_slots_, 9, 8192] F32
     int                   n_snaps_ = 0;
-    DeviceBuffer          d_pos0_;          // [1] int32_t (for hipGraph dynamic pos0!)
+    int                   n_state_slots_ = 1;
+    int                   cur_state_slot_ = 0;
+    int32_t               last_out_slots_[8] = {};
+    DeviceBuffer          d_step_meta_;     // [10] int32_t: [0]=pos0, [1]=in_slot, [2..9]=out_slots[0..7]
     DeviceBuffer          d_pos0_mtp_;      // [1] int32_t (for blk.40 MTP hipGraph!)
     DeviceBuffer          d_prefill_h_prev_;// [8192] F32 (cross-chunk carryover for MTP prefill!)
 
@@ -376,6 +382,10 @@ private:
     CoherentPinnedBuffer h_router_flag_coh_; // [1] uint32_t (system-scope release atomic counter!)
     CoherentPinnedBuffer h_exp_ptrs_coh_;    // [40][3 * kCachedPtrStride] void* (zero-copy per-layer ptr table!)
     uint32_t router_poll_seq_ = 0;
+    CoherentPinnedBuffer h_argmax_coh_;      // [kMaxT] int32_t (direct coherent argmax winner!)
+    CoherentPinnedBuffer h_argmax_flag_coh_; // [1] uint32_t (zero-syscall argmax completion counter!)
+    uint32_t argmax_poll_seq_ = 0;
+    bool stream_idle_ = true;
     PinnedBuffer h_argmax_pin_;    // [kMaxT] int32_t
 
     // Shared scratch pools for mutually-exclusive large [kPrefillT, 8192/12288] intermediates (saves 96 MiB!)
