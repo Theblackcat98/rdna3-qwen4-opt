@@ -589,6 +589,14 @@ int main(int argc, char ** argv) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
+    svr.set_logger([](const httplib::Request & req, const httplib::Response & res) {
+        if (res.status >= 400) {
+            std::printf("[qwen4_hip_server] HTTP %d %s %s\n",
+                        res.status, req.method.c_str(), req.path.c_str());
+            std::fflush(stdout);
+        }
+    });
+
     svr.Options(R"(.*)", [](const httplib::Request &, httplib::Response & res) {
         set_cors(res);
         res.status = 204;
@@ -629,7 +637,21 @@ int main(int argc, char ** argv) {
         res.set_content(j.dump(), "application/json");
     };
     svr.Get("/v1/models", handle_models);
+    svr.Get("/v1/models/", handle_models);
     svr.Get("/models", handle_models);
+    svr.Get("/models/", handle_models);
+    svr.Get(R"(/v1/models/(.+))", [&](const httplib::Request & req, httplib::Response & res) {
+        set_cors(res);
+        const std::string req_id = req.matches.size() > 1 ? req.matches[1].str() : alias;
+        json j = {
+            {"id", req_id},
+            {"object", "model"},
+            {"created", unix_now()},
+            {"owned_by", "rdna3-qwen4-opt"},
+            {"max_model_len", opts.max_ctx}
+        };
+        res.set_content(j.dump(), "application/json");
+    });
 
     svr.Get("/props", [&](const httplib::Request &, httplib::Response & res) {
         set_cors(res);
@@ -772,9 +794,9 @@ int main(int argc, char ** argv) {
     };
 
     // ------------------------------------------------------------------------
-    // POST /v1/chat/completions (OpenAI Chat Completions, streaming & sync)
+    // POST /v1/chat/completions & /chat/completions (OpenAI Chat Completions)
     // ------------------------------------------------------------------------
-    svr.Post("/v1/chat/completions", [&](const httplib::Request & req, httplib::Response & res) {
+    auto handle_chat_completions = [&](const httplib::Request & req, httplib::Response & res) {
         set_cors(res);
         json body;
         try {
@@ -1114,7 +1136,11 @@ int main(int argc, char ** argv) {
                 sink.done();
                 return true;
             });
-    });
+    };
+    svr.Post("/v1/chat/completions", handle_chat_completions);
+    svr.Post("/v1/chat/completions/", handle_chat_completions);
+    svr.Post("/chat/completions", handle_chat_completions);
+    svr.Post("/chat/completions/", handle_chat_completions);
 
     // ------------------------------------------------------------------------
     // POST /v1/completions & /completion (Raw text completion, streaming & sync)
@@ -1246,6 +1272,9 @@ int main(int argc, char ** argv) {
             });
     };
     svr.Post("/v1/completions", handle_completions);
+    svr.Post("/v1/completions/", handle_completions);
+    svr.Post("/completions", handle_completions);
+    svr.Post("/completions/", handle_completions);
     svr.Post("/completion", handle_completions);
 
     const auto vs = qwen4::VramGuard::query(0);
