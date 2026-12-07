@@ -64,6 +64,12 @@ void launch_moe_router_topk8(
     int K, int n_expert, int T, hipStream_t stream,
     int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr);
 
+void launch_moe_router_topk8_f16(
+    const uint16_t * w_router_f16, const float * x,
+    float * logits_scratch, int32_t * out_ids, float * out_weights,
+    int K, int n_expert, int T, hipStream_t stream,
+    int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr);
+
 // ============================================================================
 // RDNA3 Wave32 v_dot4_i32_i8 Quantized GEMV (T = 1..4 batched in registers)
 // ============================================================================
@@ -194,8 +200,14 @@ void launch_moe_q5_k_swiglu_q8(
     BlockQ8_1 * act_q8_out,
     int M, int K, int n_used, int T, hipStream_t stream);
 
+void launch_moe_q4_0_swiglu_q8(
+    const BlockQ4_0 * W_gate, const BlockQ4_0 * W_up,
+    const BlockQ8_1 * x, const int32_t * expert_ids,
+    BlockQ8_1 * act_q8_out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
 // Fused MoE Down + Routing-Weight Scale + Sum across n_used experts (+ optional shared_out add)!
-//   W_down: [n_expert, M, K/256] (Q4_K for blk.0..39, Q5_K for blk.40)
+//   W_down: [n_expert, M, K/256] (Q4_K for blk.0..39, Q5_K/Q4_0 for blk.40)
 //   act_q8: [T, n_used, K/32]
 //   out:    [T, M] = sum_{e=0..n_used-1} weights[t,e] * (W_down[ids[t,e]] * act_q8[t,e]) + (shared_out ? shared_out[t] : 0)
 void launch_moe_q4_k_down_reduce(
@@ -206,6 +218,12 @@ void launch_moe_q4_k_down_reduce(
 
 void launch_moe_q5_k_down_reduce(
     const BlockQ5_K * W_down, const BlockQ8_1 * act_q8,
+    const int32_t * expert_ids, const float * expert_weights,
+    const float * shared_out, float * out,
+    int M, int K, int n_used, int T, hipStream_t stream);
+
+void launch_moe_q4_0_down_reduce(
+    const BlockQ4_0 * W_down, const BlockQ8_1 * act_q8,
     const int32_t * expert_ids, const float * expert_weights,
     const float * shared_out, float * out,
     int M, int K, int n_used, int T, hipStream_t stream);
@@ -268,7 +286,16 @@ void launch_gdn_delta_step_norm_gate(
     const float * ssm_dt, const float * ssm_a, const float * ssm_norm,
     float * ssm_state, BlockQ8_1 * out_q8,
     int T, float eps, hipStream_t stream,
-    float * ssm_snaps = nullptr, const int32_t * d_state_slots = nullptr);
+    float * ssm_snaps = nullptr, const int32_t * d_state_slots = nullptr,
+    float * raw_out_scratch = nullptr);
+
+// BF16-stored GDN DeltaNet ring state (full FP32 compute in registers; halves VRAM & state BW!)
+void launch_gdn_delta_step_norm_gate_bf16(
+    const float * qkv_conv, const float * qkvz, const float * ba,
+    const float * ssm_dt, const float * ssm_a, const float * ssm_norm,
+    uint16_t * ssm_ring_bf16, BlockQ8_1 * out_q8,
+    int T, float eps, hipStream_t stream,
+    const int32_t * d_state_slots, float * raw_out_scratch);
 
 // QSA Step 1: Split Q_full[T, 16*512] -> Q_rot[T, 16, 256] (RMSNorm+IMRoPE) & gate[T, 4096];
 //             RMSNorm+IMRoPE on K[T, 2, 256]; quantize K & V into KV cache at pos[t] = pos0 + t!
@@ -311,7 +338,8 @@ void launch_ple_inject(
     const uint16_t * conv_w_f16,
     float * conv_hist, float * res_hc,
     int T, float eps, hipStream_t stream,
-    float * conv_snaps = nullptr, const int32_t * d_state_slots = nullptr);
+    float * conv_snaps = nullptr, const int32_t * d_state_slots = nullptr,
+    float * scratch_gated = nullptr, float * scratch_norm = nullptr);
 
 // Pre-allocate small internal scratch buffers before any hipGraph capture
 void init_attn_gdn_scratch();

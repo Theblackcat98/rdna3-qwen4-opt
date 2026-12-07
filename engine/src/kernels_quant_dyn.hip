@@ -1253,6 +1253,12 @@ void launch_moe_swiglu_q8_dyn(
                                   x, expert_ids, act_q8_out, M, K, n_used, T, stream);
         return;
     }
+    if (type == GgmlType::Q4_0 && T <= 8) {
+        launch_moe_q4_0_swiglu_q8(static_cast<const BlockQ4_0 *>(W_gate),
+                                  static_cast<const BlockQ4_0 *>(W_up),
+                                  x, expert_ids, act_q8_out, M, K, n_used, T, stream);
+        return;
+    }
     g_dyn_tables.ensure();
     const size_t rb  = ggml_row_bytes(type, (uint64_t)K);
     const size_t eb  = rb * (size_t)M;
@@ -1302,6 +1308,11 @@ void launch_moe_down_reduce_dyn(
     }
     if (type == GgmlType::Q5_K) {
         launch_moe_q5_k_down_reduce(static_cast<const BlockQ5_K *>(W_down), act_q8,
+                                    expert_ids, expert_weights, shared_out, out, M, K, n_used, T, stream);
+        return;
+    }
+    if (type == GgmlType::Q4_0) {
+        launch_moe_q4_0_down_reduce(static_cast<const BlockQ4_0 *>(W_down), act_q8,
                                     expert_ids, expert_weights, shared_out, out, M, K, n_used, T, stream);
         return;
     }

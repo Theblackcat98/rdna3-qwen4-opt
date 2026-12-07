@@ -336,36 +336,44 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
         ple_head_bytes_ = ggml_row_bytes(ple_embd_type_, gguf_.ple().head_dim);
     }
 
-    // 2. Upload global head weights + smart exact-quant draft LM head
+    // 2. Upload global head weights (in-place row-permuted d_output_w_ eliminates duplicate 105 MiB draft head!)
     upload_tensor("output_hc_norm.weight", d_out_hc_norm_);
     upload_tensor("output_hc_down.weight", d_out_hc_down_, &out_hc_down_type_);
     upload_tensor("output_hc_up.weight",   d_out_hc_up_,   &out_hc_up_type_);
-    upload_tensor("output.weight",         d_output_w_,    &output_type_);
 
-    // Smart 64K draft head accelerates single-row blk.40 MTP; DFlash2 needs full 248K vocab for its top-16 lattice
-    // (skipping the 110 MiB duplicate draft head also gives DFlash2 +1 extra resident MoE layer!).
+    h_vocab_perm_.clear();
+    draft_vocab_active_ = 0;
     if (has_mtp && opts_.use_ic_draft_head) {
         const int dv = std::min((int)cfg.n_vocab, opts_.draft_vocab_size);
         draft_vocab_active_ = dv;
-        h_draft_id_map_ = build_smart_draft_vocab_ids(first_shard_path, (int)cfg.n_vocab, dv);
-        d_draft_id_map_.alloc((size_t)dv * sizeof(int32_t));
-        HIP_CHECK(hipMemcpy(d_draft_id_map_.ptr, h_draft_id_map_.data(),
-                            (size_t)dv * sizeof(int32_t), hipMemcpyHostToDevice));
+        std::vector<int32_t> draft_ids = build_smart_draft_vocab_ids(first_shard_path, (int)cfg.n_vocab, dv);
+        std::vector<uint8_t> seen((size_t)cfg.n_vocab, 0);
+        h_vocab_perm_.reserve((size_t)cfg.n_vocab);
+        for (int32_t id : draft_ids) {
+            seen[id] = 1;
+            h_vocab_perm_.push_back(id);
+        }
+        for (int32_t id = 0; id < (int32_t)cfg.n_vocab; ++id) {
+            if (!seen[id]) h_vocab_perm_.push_back(id);
+        }
+        d_vocab_perm_.alloc((size_t)cfg.n_vocab * sizeof(int32_t));
+        HIP_CHECK(hipMemcpy(d_vocab_perm_.ptr, h_vocab_perm_.data(),
+                            (size_t)cfg.n_vocab * sizeof(int32_t), hipMemcpyHostToDevice));
 
-        // Gather exact rows in output_type_ for the smart draft vocab (zero quantization loss, works on ANY output quant!)
+        // Permute rows once on CPU so rows [0..dv-1] are the exact smart draft vocab and [0..n_vocab-1] is full vocab!
         const auto & out_ti = gguf_.require_tensor("output.weight");
+        output_type_ = out_ti.type;
         const auto * h_out_raw = reinterpret_cast<const uint8_t *>(gguf_.tensor_data(out_ti));
         const size_t row_bytes = ggml_row_bytes(output_type_, cfg.n_embd);
-        std::vector<uint8_t> h_draft_raw((size_t)dv * row_bytes);
-        for (int r = 0; r < dv; ++r) {
-            const int32_t gid = h_draft_id_map_[r];
-            std::memcpy(h_draft_raw.data() + (size_t)r * row_bytes,
-                        h_out_raw + (size_t)gid * row_bytes, row_bytes);
+        std::vector<uint8_t> h_perm_raw((size_t)cfg.n_vocab * row_bytes);
+        for (size_t r = 0; r < cfg.n_vocab; ++r) {
+            std::memcpy(h_perm_raw.data() + r * row_bytes,
+                        h_out_raw + (size_t)h_vocab_perm_[r] * row_bytes, row_bytes);
         }
-
-        const size_t draft_bytes = h_draft_raw.size();
-        d_draft_head_w_.alloc(draft_bytes);
-        HIP_CHECK(hipMemcpy(d_draft_head_w_.ptr, h_draft_raw.data(), draft_bytes, hipMemcpyHostToDevice));
+        d_output_w_.alloc(h_perm_raw.size());
+        HIP_CHECK(hipMemcpy(d_output_w_.ptr, h_perm_raw.data(), h_perm_raw.size(), hipMemcpyHostToDevice));
+    } else {
+        upload_tensor("output.weight", d_output_w_, &output_type_);
     }
 
     // 3. Upload all DENSE weights for all layers (blk.0..39 + optional blk.40)
@@ -416,7 +424,28 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
             upload_tensor(blk_name(il, "ple_conv1d.weight"),     L.ple_conv1d);
         }
 
-        upload_tensor(blk_name(il, "ffn_gate_inp.weight"),       L.ffn_gate_inp);
+        // Upload router gate weights as FP16 (saves 41 MiB VRAM and halves router memory bandwidth!)
+        {
+            const auto & rinfo = gguf_.require_tensor(blk_name(il, "ffn_gate_inp.weight"));
+            const size_t total = (size_t)cfg.n_expert * cfg.n_embd;
+            std::vector<uint16_t> h_f16(total);
+            if (rinfo.type == GgmlType::F32) {
+                const auto * src = reinterpret_cast<const float *>(gguf_.tensor_data(rinfo));
+                for (size_t i = 0; i < total; ++i) h_f16[i] = f32_to_fp16_cpu(src[i]);
+            } else if (rinfo.type == GgmlType::F16) {
+                std::memcpy(h_f16.data(), gguf_.tensor_data(rinfo), total * sizeof(uint16_t));
+            } else {
+                const auto * src = reinterpret_cast<const uint8_t *>(gguf_.tensor_data(rinfo));
+                const size_t rb = ggml_row_bytes(rinfo.type, cfg.n_embd);
+                std::vector<float> tmp((size_t)cfg.n_embd);
+                for (size_t e = 0; e < cfg.n_expert; ++e) {
+                    dequant_row_cpu(rinfo.type, src + e * rb, tmp.data(), (int)cfg.n_embd);
+                    for (size_t k = 0; k < cfg.n_embd; ++k) h_f16[e * cfg.n_embd + k] = f32_to_fp16_cpu(tmp[k]);
+                }
+            }
+            L.ffn_gate_inp.alloc(total * sizeof(uint16_t));
+            HIP_CHECK(hipMemcpy(L.ffn_gate_inp.ptr, h_f16.data(), total * sizeof(uint16_t), hipMemcpyHostToDevice));
+        }
         upload_tensor(blk_name(il, "ffn_gate_inp_shexp.weight"), L.ffn_gate_inp_shexp);
         upload_tensor(blk_name(il, "ffn_gate_shexp.weight"),     L.ffn_gate_shexp, &L.shexp_gate_type);
         upload_tensor(blk_name(il, "ffn_up_shexp.weight"),       L.ffn_up_shexp);
@@ -431,12 +460,47 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
         upload_tensor(blk_name(il, "nextn.hc_head_norm.weight"), mtp_w_.hc_head_norm);
         upload_tensor(blk_name(il, "nextn.hc_head_down.weight"), mtp_w_.hc_head_down, &mtp_w_.hc_head_down_type);
         upload_tensor(blk_name(il, "nextn.hc_head_up.weight"),   mtp_w_.hc_head_up,   &mtp_w_.hc_head_up_type);
-        // blk.40 MoE experts are always GPU-resident
+        // blk.40 MoE experts are speculative-draft-only (verified 100% losslessly by trunk!):
+        // re-quantize Q5_K/Q6_K/Q8_0 -> Q4_0 in memory to reclaim 96 MiB VRAM + 2x faster blk.40 MoE!
         auto & Lm = layers_[il];
         Lm.moe_resident = true;
-        upload_tensor(blk_name(il, "ffn_gate_exps.weight"), Lm.ffn_gate_exps_gpu, &Lm.moe_gate_type);
-        upload_tensor(blk_name(il, "ffn_up_exps.weight"),   Lm.ffn_up_exps_gpu);
-        upload_tensor(blk_name(il, "ffn_down_exps.weight"), Lm.ffn_down_exps_gpu, &Lm.moe_down_type);
+        auto upload_drafter_moe_q4_0 = [&](const std::string & name, DeviceBuffer & dst,
+                                           GgmlType * out_type, int n_rows_total, int row_dim) {
+            const auto & info = gguf_.require_tensor(name);
+            if (info.type == GgmlType::Q5_K || info.type == GgmlType::Q6_K || info.type == GgmlType::Q8_0) {
+                const auto * src = reinterpret_cast<const uint8_t *>(gguf_.tensor_data(info));
+                const size_t src_rb = ggml_row_bytes(info.type, (uint64_t)row_dim);
+                const size_t dst_nb = (size_t)(row_dim >> 5);
+                std::vector<BlockQ4_0> qbuf((size_t)n_rows_total * dst_nb);
+                const int n_threads = 8;
+                std::vector<std::thread> threads;
+                threads.reserve(n_threads);
+                for (int tid = 0; tid < n_threads; ++tid) {
+                    threads.emplace_back([&, tid]() {
+                        const int r0 = (n_rows_total * tid) / n_threads;
+                        const int r1 = (n_rows_total * (tid + 1)) / n_threads;
+                        std::vector<float> tmp((size_t)row_dim);
+                        for (int r = r0; r < r1; ++r) {
+                            dequant_row_cpu(info.type, src + (size_t)r * src_rb, tmp.data(), row_dim);
+                            quantize_row_q4_0_cpu(tmp.data(), qbuf.data() + (size_t)r * dst_nb, row_dim);
+                        }
+                    });
+                }
+                for (auto & th : threads) th.join();
+                if (out_type) *out_type = GgmlType::Q4_0;
+                dst.alloc(qbuf.size() * sizeof(BlockQ4_0));
+                HIP_CHECK(hipMemcpy(dst.ptr, qbuf.data(), qbuf.size() * sizeof(BlockQ4_0), hipMemcpyHostToDevice));
+            } else {
+                upload_tensor(name, dst, out_type);
+            }
+        };
+        const int n_exp_m = (int)cfg.n_expert;
+        upload_drafter_moe_q4_0(blk_name(il, "ffn_gate_exps.weight"), Lm.ffn_gate_exps_gpu,
+                                &Lm.moe_gate_type, n_exp_m * 512, (int)cfg.n_embd);
+        upload_drafter_moe_q4_0(blk_name(il, "ffn_up_exps.weight"),   Lm.ffn_up_exps_gpu,
+                                nullptr,           n_exp_m * 512, (int)cfg.n_embd);
+        upload_drafter_moe_q4_0(blk_name(il, "ffn_down_exps.weight"), Lm.ffn_down_exps_gpu,
+                                &Lm.moe_down_type, n_exp_m * (int)cfg.n_embd, 512);
     }
 
     // 4. Allocate Persistent States (GDN + PLE unified ring buffers for 0.00 ms O(1) rollback, QSA KV + Indexer)
@@ -457,7 +521,7 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     for (int il = 0; il < n_trunk; ++il) {
         if (layers_[il].is_recurrent) {
             gdn_states_[il].conv_ring.alloc((size_t)n_state_slots_ * 3 * 8192 * sizeof(float));
-            gdn_states_[il].ssm_ring.alloc((size_t)n_state_slots_ * 32 * 128 * 128 * sizeof(float));
+            gdn_states_[il].ssm_ring.alloc((size_t)n_state_slots_ * 32 * 128 * 128 * sizeof(uint16_t));
         }
     }
     d_ple_conv_ring_.alloc((size_t)n_state_slots_ * 9 * 8192 * sizeof(float));
@@ -504,8 +568,6 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
         d_h_nextn_.alloc(kPrefillT * 8192 * sizeof(float));
         d_h_mtp_a_.alloc(8192 * sizeof(float));
         d_h_mtp_b_.alloc(8192 * sizeof(float));
-        d_mtp_enorm_.alloc(kPrefillT * 2048 * sizeof(float));
-        d_mtp_eh_q8_.alloc((size_t)kPrefillT * 4 * (4096 / 32) * sizeof(BlockQ8_1));
     }
 
     d_hc_xn_f32_.alloc(kPrefillT * 8192 * sizeof(float));
@@ -526,8 +588,6 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     d_idx_scores_.alloc((size_t)kIdxBatch * ((opts_.max_ctx / 4) + 64) * sizeof(uint16_t));
     d_idx_sel_.alloc(kPrefillT * 512 * sizeof(int32_t));
 
-    d_ple_val_.alloc(kPrefillT * 2048 * sizeof(float));
-
     d_router_logits_.alloc(kPrefillT * 256 * sizeof(float));
     d_router_ids_.alloc(kPrefillT * 8 * sizeof(int32_t));
     d_router_ews_.alloc(kPrefillT * 8 * sizeof(float));
@@ -539,7 +599,8 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     d_exp_offsets_.alloc(256 * sizeof(int32_t));
     d_grouped_slots_.alloc(kPrefillT * 8 * sizeof(int32_t));
 
-    d_logits_.alloc((size_t)kMaxT * cfg.n_vocab * sizeof(float));
+    logits_max_rows_ = has_dflash2 ? kMaxT : 4;
+    d_logits_.alloc((size_t)logits_max_rows_ * cfg.n_vocab * sizeof(float));
     d_argmax_id_.alloc(kMaxT * sizeof(int32_t));
     d_max_val_.alloc(kMaxT * sizeof(float));
     d_cands_.alloc((size_t)kMaxT * kMaxCands * sizeof(LogitCandidate));
@@ -679,7 +740,7 @@ void Qwen4Engine::reset_kv_and_state() {
 
     for (auto & s : gdn_states_) {
         if (s.conv_ring.ptr) HIP_CHECK(hipMemsetAsync(s.conv_ring.ptr, 0, 3 * 8192 * sizeof(float), stream_));
-        if (s.ssm_ring.ptr)  HIP_CHECK(hipMemsetAsync(s.ssm_ring.ptr,  0, (size_t)32 * 128 * 128 * sizeof(float), stream_));
+        if (s.ssm_ring.ptr)  HIP_CHECK(hipMemsetAsync(s.ssm_ring.ptr,  0, (size_t)32 * 128 * 128 * sizeof(uint16_t), stream_));
     }
     if (d_ple_conv_ring_.ptr) {
         HIP_CHECK(hipMemsetAsync(d_ple_conv_ring_.ptr, 0, 9 * 8192 * sizeof(float), stream_));
@@ -953,14 +1014,15 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
         launch_gemv_f32_or_q8(L.ple_key_type, L.ple_key.ptr, d_ple_emb_.as<float>(), d_cur_q8_.as<BlockQ8_1>(),
                               ptr_ple_key(), 8192, H, T, 1.0f, stream_);
         launch_gemv_f32_or_q8(L.ple_val_type, L.ple_value.ptr, d_ple_emb_.as<float>(), d_cur_q8_.as<BlockQ8_1>(),
-                              d_ple_val_.as<float>(), H, H, T, 1.0f, stream_);
+                              ptr_ple_val(), H, H, T, 1.0f, stream_);
         float * ple_ptr = d_slots
             ? d_ple_conv_ring_.as<float>()
             : (d_ple_conv_ring_.as<float>() + (size_t)cur_state_slot_ * 9 * 8192);
-        launch_ple_inject(ptr_ple_key(), d_ple_val_.as<float>(),
+        launch_ple_inject(ptr_ple_key(), ptr_ple_val(),
                           L.ple_norm_key.as<float>(), L.ple_norm_query.as<float>(), L.ple_norm_conv.as<float>(),
                           L.ple_conv1d.as<uint16_t>(), ple_ptr, d_res_hc_.as<float>(),
-                          T, cfg.rms_norm_eps, stream_, nullptr, d_slots);
+                          T, cfg.rms_norm_eps, stream_, nullptr, d_slots,
+                          d_pool_b_.as<float>(), d_hc_xn_f32_.as<float>());
     }
 
     // 1. Attention HC Pre-Mix
@@ -977,16 +1039,16 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
         float * conv_ptr = d_slots
             ? gdn_states_[il].conv_ring.as<float>()
             : (gdn_states_[il].conv_ring.as<float>() + (size_t)cur_state_slot_ * 3 * 8192);
-        float * ssm_ptr = d_slots
-            ? gdn_states_[il].ssm_ring.as<float>()
-            : (gdn_states_[il].ssm_ring.as<float>() + (size_t)cur_state_slot_ * 32 * 128 * 128);
+        uint16_t * ssm_ptr = d_slots
+            ? gdn_states_[il].ssm_ring.as<uint16_t>()
+            : (gdn_states_[il].ssm_ring.as<uint16_t>() + (size_t)cur_state_slot_ * 32 * 128 * 128);
         launch_gdn_conv1d_silu_l2(ptr_qkvz(), conv_ptr,
                                   L.ssm_conv1d.as<float>(), ptr_qkv_conv(), T, cfg.rms_norm_eps, stream_,
                                   nullptr, d_slots);
-        launch_gdn_delta_step_norm_gate(ptr_qkv_conv(), ptr_qkvz(), d_ba_.as<float>(),
-                                        L.ssm_dt.as<float>(), L.ssm_a.as<float>(), L.ssm_norm.as<float>(),
-                                        ssm_ptr, d_attn_out_q8_.as<BlockQ8_1>(),
-                                        T, cfg.rms_norm_eps, stream_, nullptr, d_slots);
+        launch_gdn_delta_step_norm_gate_bf16(ptr_qkv_conv(), ptr_qkvz(), d_ba_.as<float>(),
+                                             L.ssm_dt.as<float>(), L.ssm_a.as<float>(), L.ssm_norm.as<float>(),
+                                             ssm_ptr, d_attn_out_q8_.as<BlockQ8_1>(),
+                                             T, cfg.rms_norm_eps, stream_, d_slots, d_hc_xn_f32_.as<float>());
         launch_gemv_auto(L.ssm_out_type, L.ssm_out.ptr, d_attn_out_q8_.as<BlockQ8_1>(),
                          d_branch_out_.as<float>(), H, 4096, T, 1.0f, stream_);
     } else {
@@ -1051,11 +1113,11 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
     // 5. Launch MoE Router FIRST: for cached layers, write IDs directly to coherent pinned host RAM
     //    + system-scope atomic increment so CPU polls in ~1-2 us with ZERO D2H memcpy or hipEventSynchronize!
     const bool direct_host_router = (!L.moe_resident && copy_router_d2h);
-    launch_moe_router_topk8(L.ffn_gate_inp.as<float>(), d_cur_f32_.as<float>(),
-                            d_router_logits_.as<float>(), d_router_ids_.as<int32_t>(),
-                            d_router_ews_.as<float>(), H, (int)cfg.n_expert, T, stream_,
-                            direct_host_router ? h_router_ids_coh_.dev_as<int32_t>() : nullptr,
-                            direct_host_router ? h_router_flag_coh_.dev_as<uint32_t>() : nullptr);
+    launch_moe_router_topk8_f16(L.ffn_gate_inp.as<uint16_t>(), d_cur_f32_.as<float>(),
+                                d_router_logits_.as<float>(), d_router_ids_.as<int32_t>(),
+                                d_router_ews_.as<float>(), H, (int)cfg.n_expert, T, stream_,
+                                direct_host_router ? h_router_ids_coh_.dev_as<int32_t>() : nullptr,
+                                direct_host_router ? h_router_flag_coh_.dev_as<uint32_t>() : nullptr);
 }
 
 void Qwen4Engine::run_layer_shexp(int il, int T) {
@@ -1339,13 +1401,15 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
     // 5. Final Head Mixer (output_hc_norm/down/up) + Full 248K LM Head
     if (compute_logits) {
         double t_h0 = profile_enabled_ ? now_ms() : 0.0;
-        if (logits_last_only || T > kMaxT) {
+        const int32_t * d_perm = d_vocab_perm_.ptr ? d_vocab_perm_.as<int32_t>() : nullptr;
+        const bool last_only_eff = logits_last_only || (argmax_only ? (T > kMaxT) : (T > logits_max_rows_));
+        if (last_only_eff) {
             run_hc_mix(d_res_hc_.as<float>() + (size_t)(T - 1) * 8192,
                        d_out_hc_norm_, d_out_hc_down_, out_hc_down_type_,
                        d_out_hc_up_, out_hc_up_type_, false, 1);
             if (argmax_only) {
                 launch_lm_head_argmax_dyn(output_type_, d_output_w_.ptr, d_cur_q8_.as<BlockQ8_1>(),
-                                          d_argmax_id_.as<int32_t>(), nullptr, (int)cfg.n_vocab, H, 1, stream_,
+                                          d_argmax_id_.as<int32_t>(), d_perm, (int)cfg.n_vocab, H, 1, stream_,
                                           h_argmax_coh_.dev_as<int32_t>(), h_argmax_flag_coh_.dev_as<uint32_t>());
             } else {
                 launch_gemv_dyn(output_type_, d_output_w_.ptr, d_cur_q8_.as<BlockQ8_1>(),
@@ -1357,7 +1421,7 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
                        d_out_hc_up_, out_hc_up_type_, false, T);
             if (argmax_only) {
                 launch_lm_head_argmax_dyn(output_type_, d_output_w_.ptr, d_cur_q8_.as<BlockQ8_1>(),
-                                          d_argmax_id_.as<int32_t>(), nullptr, (int)cfg.n_vocab, H, T, stream_,
+                                          d_argmax_id_.as<int32_t>(), d_perm, (int)cfg.n_vocab, H, T, stream_,
                                           h_argmax_coh_.dev_as<int32_t>(), h_argmax_flag_coh_.dev_as<uint32_t>());
             } else {
                 launch_gemv_dyn(output_type_, d_output_w_.ptr, d_cur_q8_.as<BlockQ8_1>(),
@@ -1403,12 +1467,12 @@ void Qwen4Engine::prefill_mtp_chunk(int pos0, int chunk) {
         }
         const int pos_mtp0 = pos0 + skip0 - 1;
         launch_rmsnorm_q8_1(d_e_ptr, mtp_w_.enorm.as<float>(),
-                            d_mtp_enorm_.as<float>(), nullptr, H, 1, M, cfg.rms_norm_eps, 0, stream_);
+                            ptr_mtp_enorm(), nullptr, H, 1, M, cfg.rms_norm_eps, 0, stream_);
         launch_rmsnorm_q8_1(d_h_ptr, mtp_w_.hnorm.as<float>(),
                             ptr_mtp_hnorm(), nullptr, H, C, M, cfg.rms_norm_eps, H, stream_);
-        launch_mtp_eh_concat_q8(d_mtp_enorm_.as<float>(), ptr_mtp_hnorm(),
-                                d_mtp_eh_q8_.as<BlockQ8_1>(), H, C, M, stream_);
-        launch_gemv_auto(mtp_w_.eh_proj_type, mtp_w_.eh_proj.ptr, d_mtp_eh_q8_.as<BlockQ8_1>(),
+        launch_mtp_eh_concat_q8(ptr_mtp_enorm(), ptr_mtp_hnorm(),
+                                ptr_mtp_eh_q8(), H, C, M, stream_);
+        launch_gemv_auto(mtp_w_.eh_proj_type, mtp_w_.eh_proj.ptr, ptr_mtp_eh_q8(),
                          d_res_hc_.as<float>(), H, 2 * H, C * M, 1.0f, stream_);
         run_layer(il, pos_mtp0, M, true, nullptr, false);
     }
@@ -1462,8 +1526,17 @@ void Qwen4Engine::get_logits(std::vector<float> & out, int tok_idx) const {
     const size_t V = gguf_.config().n_vocab;
     out.resize(V);
     HIP_CHECK(hipStreamSynchronize(stream_));
-    HIP_CHECK(hipMemcpy(out.data(), d_logits_.as<float>() + (size_t)tok_idx * V,
-                        V * sizeof(float), hipMemcpyDeviceToHost));
+    if (!h_vocab_perm_.empty()) {
+        std::vector<float> tmp(V);
+        HIP_CHECK(hipMemcpy(tmp.data(), d_logits_.as<float>() + (size_t)tok_idx * V,
+                            V * sizeof(float), hipMemcpyDeviceToHost));
+        for (size_t r = 0; r < V; ++r) {
+            out[(size_t)h_vocab_perm_[r]] = tmp[r];
+        }
+    } else {
+        HIP_CHECK(hipMemcpy(out.data(), d_logits_.as<float>() + (size_t)tok_idx * V,
+                            V * sizeof(float), hipMemcpyDeviceToHost));
+    }
 }
 
 int32_t Qwen4Engine::argmax_trunk(int tok_idx) {
@@ -1473,7 +1546,10 @@ int32_t Qwen4Engine::argmax_trunk(int tok_idx) {
     HIP_CHECK(hipMemcpyAsync(h_argmax_pin_.ptr, d_argmax_id_.ptr, sizeof(int32_t),
                              hipMemcpyDeviceToHost, stream_));
     HIP_CHECK(hipStreamSynchronize(stream_));
-    return h_argmax_pin_.as<int32_t>()[0];
+    const int32_t local_id = h_argmax_pin_.as<int32_t>()[0];
+    return (!h_vocab_perm_.empty() && local_id >= 0 && local_id < (int32_t)h_vocab_perm_.size())
+        ? h_vocab_perm_[local_id]
+        : local_id;
 }
 
 int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp,
@@ -1502,12 +1578,12 @@ int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int
 
     auto emit_mtp_body = [&](const int32_t * d_pos_ptr) {
         launch_rmsnorm_q8_1(d_emb_.as<float>(), mtp_w_.enorm.as<float>(),
-                            d_mtp_enorm_.as<float>(), nullptr, H, 1, 1, cfg.rms_norm_eps, 0, stream_);
+                            ptr_mtp_enorm(), nullptr, H, 1, 1, cfg.rms_norm_eps, 0, stream_);
         launch_rmsnorm_q8_1(d_h_in, mtp_w_.hnorm.as<float>(),
                             ptr_mtp_hnorm(), nullptr, H, C, 1, cfg.rms_norm_eps, H, stream_);
-        launch_mtp_eh_concat_q8(d_mtp_enorm_.as<float>(), ptr_mtp_hnorm(),
-                                d_mtp_eh_q8_.as<BlockQ8_1>(), H, C, 1, stream_);
-        launch_gemv_auto(mtp_w_.eh_proj_type, mtp_w_.eh_proj.ptr, d_mtp_eh_q8_.as<BlockQ8_1>(),
+        launch_mtp_eh_concat_q8(ptr_mtp_enorm(), ptr_mtp_hnorm(),
+                                ptr_mtp_eh_q8(), H, C, 1, stream_);
+        launch_gemv_auto(mtp_w_.eh_proj_type, mtp_w_.eh_proj.ptr, ptr_mtp_eh_q8(),
                          d_res_hc_.as<float>(), H, 2 * H, C, 1.0f, stream_);
         run_layer(il, pos_mtp, 1, true, d_pos_ptr, false);
         if (d_h_out) {
@@ -1518,10 +1594,10 @@ int32_t Qwen4Engine::run_mtp_draft_step(int32_t token, const float * d_h_in, int
             run_hc_mix(d_res_hc_.as<float>(),
                        mtp_w_.hc_head_norm, mtp_w_.hc_head_down, mtp_w_.hc_head_down_type,
                        mtp_w_.hc_head_up, mtp_w_.hc_head_up_type, false, 1);
-            const bool use_ic = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
+            const bool use_ic = opts_.use_ic_draft_head && (draft_vocab_active_ > 0) && (d_vocab_perm_.ptr != nullptr);
             const int V = use_ic ? draft_vocab_active_ : (int)cfg.n_vocab;
-            const void * w_head = use_ic ? d_draft_head_w_.ptr : d_output_w_.ptr;
-            const int32_t * id_map = use_ic ? d_draft_id_map_.as<int32_t>() : nullptr;
+            const void * w_head = d_output_w_.ptr;
+            const int32_t * id_map = d_vocab_perm_.ptr ? d_vocab_perm_.as<int32_t>() : nullptr;
             if (!need_logits) {
                 launch_lm_head_argmax_dyn(output_type_, w_head, d_cur_q8_.as<BlockQ8_1>(),
                                           d_argmax_id_.as<int32_t>(), id_map, V, H, 1, stream_,
@@ -1597,10 +1673,9 @@ void Qwen4Engine::run_dflash2_draft(
     HIP_CHECK(hipMemcpyAsync(d_dflash_embd_.ptr, h_dflash_embd_pin_.ptr,
                              (size_t)B * H * sizeof(float), hipMemcpyHostToDevice, stream_));
 
-    const bool use_ic = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
-    const int V = use_ic ? draft_vocab_active_ : (int)cfg.n_vocab;
-    const void * w_head = use_ic ? d_draft_head_w_.ptr : d_output_w_.ptr;
-    const int32_t * id_map = use_ic ? d_draft_id_map_.as<int32_t>() : nullptr;
+    const int V = (int)cfg.n_vocab;
+    const void * w_head = d_output_w_.ptr;
+    const int32_t * id_map = d_vocab_perm_.ptr ? d_vocab_perm_.as<int32_t>() : nullptr;
 
     dflash2_.draft_block(
         anchor_tok, pos0, n_draft, d_dflash_embd_.as<float>(),
@@ -1884,9 +1959,10 @@ GenerateResult Qwen4Engine::generate_stream(
     const auto & cfg = gguf_.config();
     const int V_full = (int)cfg.n_vocab;
     const bool has_mtp = (layers_.size() > cfg.n_layer_main());
-    const bool use_ic  = opts_.use_ic_draft_head && (d_draft_head_w_.ptr != nullptr);
+    const bool use_ic  = opts_.use_ic_draft_head && (draft_vocab_active_ > 0) && !h_vocab_perm_.empty();
     const int V_draft  = use_ic ? draft_vocab_active_ : V_full;
-    const std::vector<int32_t> * draft_map_ptr = use_ic ? &h_draft_id_map_ : nullptr;
+    const std::vector<int32_t> * full_map_ptr  = h_vocab_perm_.empty() ? nullptr : &h_vocab_perm_;
+    const std::vector<int32_t> * draft_map_ptr = use_ic ? &h_vocab_perm_ : full_map_ptr;
     const bool pure_greedy = (sp.temp <= 0.0f) && (sp.presence_penalty == 0.0f) && (sp.repeat_penalty == 1.0f);
 
     if ((int)prompt_tokens.size() >= opts_.max_ctx - 8) {
@@ -1985,27 +2061,8 @@ GenerateResult Qwen4Engine::generate_stream(
     if (pure_greedy) {
         cur_tok = argmax_trunk(last_row);
     } else {
-        // Run candidate extraction on row `last_row` only
         SparseDist d0;
-        const float margin = std::max(18.0f, 16.0f * std::max(sp.temp, 1.0f) + std::fabs(sp.presence_penalty) + 2.0f);
-        launch_logit_candidates_f32(d_logits_.as<float>() + (size_t)last_row * V_full, V_full, 1, margin, kMaxCands,
-                                    d_argmax_id_.as<int32_t>(), d_max_val_.as<float>(),
-                                    d_cands_.as<LogitCandidate>(), d_cand_cnts_.as<uint32_t>(), stream_);
-        HIP_CHECK(hipMemcpyAsync(h_cand_cnts_pin_.ptr, d_cand_cnts_.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost, stream_));
-        HIP_CHECK(hipStreamSynchronize(stream_));
-        const uint32_t cnt = h_cand_cnts_pin_.as<uint32_t>()[0];
-        std::vector<LogitCandidate> cands;
-        if (cnt > 0 && (int)cnt <= kMaxCands) {
-            HIP_CHECK(hipMemcpy(h_cands_pin_.ptr, d_cands_.ptr, (size_t)cnt * sizeof(LogitCandidate), hipMemcpyDeviceToHost));
-            cands.assign(h_cands_pin_.as<LogitCandidate>(), h_cands_pin_.as<LogitCandidate>() + cnt);
-        } else {
-            host_full_fallback.resize((size_t)V_full);
-            HIP_CHECK(hipMemcpy(host_full_fallback.data(), d_logits_.as<float>() + (size_t)last_row * V_full,
-                                (size_t)V_full * sizeof(float), hipMemcpyDeviceToHost));
-            cands.resize((size_t)V_full);
-            for (int i = 0; i < V_full; ++i) cands[i] = {i, host_full_fallback[i]};
-        }
-        d0 = build_dist_from_cands(cands, sp, seen_mask);
+        extract_dists(1, V_full, &d0, full_map_ptr);
         cur_tok = d0.sample(rng);
     }
 
@@ -2072,7 +2129,7 @@ GenerateResult Qwen4Engine::generate_stream(
                 poll_argmax_ready(1);
                 cur_tok = h_argmax_coh_.as<const int32_t>()[0];
             } else {
-                extract_dists(1, V_full, target_dists);
+                extract_dists(1, V_full, target_dists, full_map_ptr);
                 cur_tok = target_dists[0].sample(rng);
             }
             if (!emit_tok(cur_tok)) break;
@@ -2133,7 +2190,7 @@ GenerateResult Qwen4Engine::generate_stream(
             }
             bonus_tok = target_argmax[n_acc];
         } else {
-            extract_dists(T, V_full, target_dists);
+            extract_dists(T, V_full, target_dists, full_map_ptr);
             bool rejected = false;
             for (int d = 0; d < k_draft; ++d) {
                 const int32_t cand = verify_buf[d + 1];

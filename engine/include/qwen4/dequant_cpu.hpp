@@ -30,6 +30,48 @@ inline float bf16_to_f32_cpu(uint16_t b) {
     return out;
 }
 
+inline uint16_t f32_to_fp16_cpu(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t round_bit = 1u << (shift - 1);
+        return (uint16_t)(sign | ((mant + round_bit) >> shift));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    mant += 0x00001000u;
+    if (mant & 0x00800000u) { mant = 0; ++exp; if (exp >= 31) return (uint16_t)(sign | 0x7BFFu); }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
+inline void quantize_row_q4_0_cpu(const float * src, BlockQ4_0 * dst, int n) {
+    const int nb = n >> 5;
+    for (int b = 0; b < nb; ++b) {
+        const float * x = src + b * 32;
+        float amax = 0.0f;
+        float max_s = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            const float av = std::fabs(x[i]);
+            if (av > amax) { amax = av; max_s = x[i]; }
+        }
+        const float d  = max_s / -8.0f;
+        const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+        dst[b].d = f32_to_fp16_cpu(d);
+        for (int i = 0; i < 16; ++i) {
+            int x0 = (int)(x[i]      * id + 8.5f);
+            int x1 = (int)(x[i + 16] * id + 8.5f);
+            if (x0 < 0) x0 = 0; else if (x0 > 15) x0 = 15;
+            if (x1 < 0) x1 = 0; else if (x1 > 15) x1 = 15;
+            dst[b].qs[i] = (uint8_t)((x0 & 0xF) | ((x1 & 0xF) << 4));
+        }
+    }
+}
+
 inline void get_scale_min_k4_cpu_u(int j, const uint8_t * q, uint8_t & d, uint8_t & m) {
     if (j < 4) {
         d = q[j] & 63;

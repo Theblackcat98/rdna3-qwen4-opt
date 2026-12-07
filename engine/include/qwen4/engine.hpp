@@ -205,7 +205,7 @@ private:
         DeviceBuffer ple_conv1d;          // F16 [4, 8192]
 
         // MoE Router + Shared Expert
-        DeviceBuffer ffn_gate_inp;        // F32 [2048, 256]
+        DeviceBuffer ffn_gate_inp;        // FP16 [2048, 256] (halves VRAM & bandwidth!)
         DeviceBuffer ffn_gate_inp_shexp;  // F32 [2048]
         DeviceBuffer ffn_gate_shexp;      // [2048, 512] (any quant)
         DeviceBuffer ffn_up_shexp;        // [2048, 512]
@@ -241,7 +241,7 @@ private:
 
     struct GdnState {
         DeviceBuffer conv_ring; // [n_state_slots, 3, 8192] F32 (unified ring: zero-copy O(1) rollback!)
-        DeviceBuffer ssm_ring;  // [n_state_slots, 32, 128, 128] F32
+        DeviceBuffer ssm_ring;  // [n_state_slots, 32, 128, 128] BF16 (FP32 compute, 2x less VRAM & state BW!)
     };
 
     struct QsaCache {
@@ -328,11 +328,10 @@ private:
     DeviceBuffer d_out_hc_up_;     // [256, 8192] (any quant)
     GgmlType     out_hc_down_type_ = GgmlType::Q8_0;
     GgmlType     out_hc_up_type_   = GgmlType::Q8_0;
-    DeviceBuffer d_output_w_;      // [2048, 248320] (Q6_K, Q8_0, Q5_K, Q4_K, etc.)
+    DeviceBuffer d_output_w_;      // [2048, 248320] (in-place permuted when IC draft head enabled: rows 0..dv-1 = draft vocab!)
     GgmlType     output_type_      = GgmlType::Q6_K;
-    DeviceBuffer d_draft_head_w_;  // [2048, draft_vocab_active_] (same quant as output_type_!)
-    DeviceBuffer d_draft_id_map_;  // int32 [draft_vocab_active_] (local draft row -> global vocab ID)
-    std::vector<int32_t> h_draft_id_map_;
+    DeviceBuffer d_vocab_perm_;    // int32 [248320] (permuted row -> canonical vocab ID; empty when unpermuted)
+    std::vector<int32_t> h_vocab_perm_;
     int          draft_vocab_active_ = 0;
 
     std::vector<LayerWeights> layers_; // 40 trunk + 1 optional blk.40 MTP
@@ -398,8 +397,6 @@ private:
     DeviceBuffer d_h_nextn_;       // [kPrefillT, 8192] F32 (trunk residual before final head)
     DeviceBuffer d_h_mtp_a_;       // [8192] F32
     DeviceBuffer d_h_mtp_b_;       // [8192] F32
-    DeviceBuffer d_mtp_enorm_;     // [kPrefillT, 2048] F32
-    DeviceBuffer d_mtp_eh_q8_;     // [kPrefillT * 4 * 128] BlockQ8_1
 
     DeviceBuffer d_hc_xn_f32_;     // [kPrefillT, 8192] F32
     DeviceBuffer d_hc_xn_q8_;      // [kPrefillT, 256] BlockQ8_1
@@ -420,9 +417,7 @@ private:
     DeviceBuffer d_idx_scores_;    // [kIdxBatch, max_ctx/4 + 64] uint16_t FP16
     DeviceBuffer d_idx_sel_;       // [kPrefillT, 512] int32_t
 
-    DeviceBuffer d_ple_val_;       // [kPrefillT, 2048] F32
-
-    // Aliased view helpers (fixed addresses -> 100% hipGraph-safe!)
+    // Aliased view helpers (fixed addresses -> 100% hipGraph-safe, saves 53 MiB VRAM!)
     float * ptr_qkvz()      { return d_pool_a_.as<float>(); }
     float * ptr_q_full()    { return d_pool_a_.as<float>(); }
     float * ptr_ple_key()   { return d_pool_a_.as<float>(); }
@@ -432,6 +427,9 @@ private:
     float * ptr_q_rot()     { return d_pool_b_.as<float>(); }
     float * ptr_q_gate()    { return d_pool_b_.as<float>() + (size_t)kPrefillT * 4096; }
     float * ptr_mtp_hnorm() { return d_pool_b_.as<float>(); }
+    float * ptr_ple_val()   { return d_cur_f32_.as<float>(); }
+    float * ptr_mtp_enorm() { return d_cur_f32_.as<float>(); }
+    BlockQ8_1 * ptr_mtp_eh_q8() { return d_hc_xn_f32_.as<BlockQ8_1>(); }
 
     // MoE scratch
     DeviceBuffer d_router_logits_; // [kPrefillT, 256] F32
@@ -447,7 +445,8 @@ private:
 
     // Output logits, argmax & stochastic candidate filter buffers
     static constexpr int kMaxCands = 4096;
-    DeviceBuffer d_logits_;        // [kMaxT, 248320] F32
+    int          logits_max_rows_ = 4;
+    DeviceBuffer d_logits_;        // [logits_max_rows_, 248320] F32
     DeviceBuffer d_argmax_id_;     // [kMaxT] int32_t
     DeviceBuffer d_max_val_;       // [kMaxT] float
     DeviceBuffer d_cands_;         // [kMaxT, kMaxCands] LogitCandidate

@@ -165,6 +165,56 @@ void kernel_router_logits(
     }
 }
 
+__global__ __launch_bounds__(128)
+void kernel_router_logits_f16(
+    const uint16_t * __restrict__ W_router,
+    const float * __restrict__ x,
+    float * __restrict__ logits,
+    int K, int n_expert)
+{
+    const int tok     = blockIdx.y;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int e0      = (blockIdx.x * 4 + wave_id) * 2;
+    if (e0 >= n_expert) return;
+    const bool has_e1 = (e0 + 1) < n_expert;
+
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + (size_t)tok * K);
+    const uint4 * w0  = reinterpret_cast<const uint4 *>(W_router + (size_t)e0 * K);
+    const uint4 * w1  = has_e1 ? reinterpret_cast<const uint4 *>(W_router + (size_t)(e0 + 1) * K) : w0;
+    const int K8 = K >> 3;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int i = lane; i < K8; i += 32) {
+        const float4 xa = x4[i * 2 + 0];
+        const float4 xb = x4[i * 2 + 1];
+        const uint4  u0 = w0[i];
+        __half2 h00, h01, h02, h03;
+        memcpy(&h00, &u0.x, 4); memcpy(&h01, &u0.y, 4);
+        memcpy(&h02, &u0.z, 4); memcpy(&h03, &u0.w, 4);
+        const float2 f00 = __half22float2(h00), f01 = __half22float2(h01);
+        const float2 f02 = __half22float2(h02), f03 = __half22float2(h03);
+        a0 += f00.x * xa.x + f00.y * xa.y + f01.x * xa.z + f01.y * xa.w
+            + f02.x * xb.x + f02.y * xb.y + f03.x * xb.z + f03.y * xb.w;
+        if (has_e1) {
+            const uint4 u1 = w1[i];
+            __half2 h10, h11, h12, h13;
+            memcpy(&h10, &u1.x, 4); memcpy(&h11, &u1.y, 4);
+            memcpy(&h12, &u1.z, 4); memcpy(&h13, &u1.w, 4);
+            const float2 f10 = __half22float2(h10), f11 = __half22float2(h11);
+            const float2 f12 = __half22float2(h12), f13 = __half22float2(h13);
+            a1 += f10.x * xa.x + f10.y * xa.y + f11.x * xa.z + f11.y * xa.w
+                + f12.x * xb.x + f12.y * xb.y + f13.x * xb.z + f13.y * xb.w;
+        }
+    }
+    a0 = warp_sum32(a0);
+    if (has_e1) a1 = warp_sum32(a1);
+    if (lane == 0) {
+        logits[(size_t)tok * n_expert + e0] = a0;
+        if (has_e1) logits[(size_t)tok * n_expert + e0 + 1] = a1;
+    }
+}
+
 // Warp-parallel Softmax + Top-8 over 256 experts (1 Wave32 = 8 experts/lane -> ~3 us instead of 28 us!)
 __global__ __launch_bounds__(32)
 void kernel_router_softmax_topk8(
@@ -571,6 +621,19 @@ void launch_moe_router_topk8(
     dim3 g1((n_expert + 7) / 8, T), b1(128);
     hipLaunchKernelGGL(kernel_router_logits, g1, b1, 0, stream,
                        w_router, x, logits_scratch, K, n_expert);
+    dim3 g2(T), b2(32);
+    hipLaunchKernelGGL(kernel_router_softmax_topk8, g2, b2, 0, stream,
+                       logits_scratch, out_ids, out_weights, n_expert, host_out_ids, host_ready_flag);
+}
+
+void launch_moe_router_topk8_f16(
+    const uint16_t * w_router_f16, const float * x,
+    float * logits_scratch, int32_t * out_ids, float * out_weights,
+    int K, int n_expert, int T, hipStream_t stream,
+    int32_t * host_out_ids, uint32_t * host_ready_flag) {
+    dim3 g1((n_expert + 7) / 8, T), b1(128);
+    hipLaunchKernelGGL(kernel_router_logits_f16, g1, b1, 0, stream,
+                       w_router_f16, x, logits_scratch, K, n_expert);
     dim3 g2(T), b2(32);
     hipLaunchKernelGGL(kernel_router_softmax_topk8, g2, b2, 0, stream,
                        logits_scratch, out_ids, out_weights, n_expert, host_out_ids, host_ready_flag);

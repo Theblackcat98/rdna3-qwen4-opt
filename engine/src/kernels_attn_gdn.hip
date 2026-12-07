@@ -25,6 +25,31 @@ __device__ __forceinline__ uint16_t f32_to_fp16(float f) {
     return u;
 }
 
+__device__ __forceinline__ float bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t)b << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16(float f) {
+    uint32_t u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+__device__ __forceinline__ float4 load_bf16x4(const uint2 & v) {
+    return make_float4(
+        bf16_to_f32((uint16_t)(v.x & 0xFFFFu)),
+        bf16_to_f32((uint16_t)(v.x >> 16)),
+        bf16_to_f32((uint16_t)(v.y & 0xFFFFu)),
+        bf16_to_f32((uint16_t)(v.y >> 16)));
+}
+
+__device__ __forceinline__ uint2 pack_bf16x4(const float4 & f) {
+    uint2 r;
+    r.x = (uint32_t)f32_to_bf16(f.x) | ((uint32_t)f32_to_bf16(f.y) << 16);
+    r.y = (uint32_t)f32_to_bf16(f.z) | ((uint32_t)f32_to_bf16(f.w) << 16);
+    return r;
+}
+
 __device__ __forceinline__ float warp_sum32(float v) {
     v += __shfl_xor(v, 16, 32);
     v += __shfl_xor(v, 8, 32);
@@ -279,6 +304,91 @@ void kernel_gdn_delta_step_128wg(
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
             S_head[(j_base + r) * 32 + lane] = S_reg[r];
+        }
+    }
+}
+
+// BF16-stored GDN DeltaNet 128-WG Step: FULL FP32 compute in registers, BF16 storage (halves VRAM & state BW!)
+__global__ __launch_bounds__(128)
+void kernel_gdn_delta_step_128wg_bf16(
+    const float * __restrict__ qkv_conv, // [T, 8192]
+    const float * __restrict__ ba,       // [T, 64]
+    const float * __restrict__ ssm_dt,   // [32]
+    const float * __restrict__ ssm_a,    // [32]
+    uint16_t * __restrict__ ssm_ring,    // [n_slots, 32, 128, 128] BF16
+    float * __restrict__ raw_out,        // [T, 32, 128]
+    const int32_t * __restrict__ d_state_slots, // optional [1 + T] ring slot map
+    int T)
+{
+    const int h       = blockIdx.x;
+    const int chunk   = blockIdx.y;
+    const int kh      = h & 15;
+    const int wave_id = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int j_base  = chunk * 32 + wave_id * 8;
+
+    const int in_slot = d_state_slots ? d_state_slots[0] : 0;
+    uint2 * S_head = reinterpret_cast<uint2 *>(
+        ssm_ring + ((size_t)in_slot * 32 + h) * 128 * 128);
+
+    float4 S_reg[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        S_reg[r] = load_bf16x4(S_head[(j_base + r) * 32 + lane]);
+    }
+
+    const float dt_b = ssm_dt[h];
+    const float a_h  = ssm_a[h];
+    const float q_scale = 0.08838834764831845f;
+
+    for (int t = 0; t < T; ++t) {
+        const float * qkvt = qkv_conv + (size_t)t * 8192;
+        const float4 qv = reinterpret_cast<const float4 *>(qkvt + kh * 128)[lane];
+        const float4 kv = reinterpret_cast<const float4 *>(qkvt + 2048 + kh * 128)[lane];
+        const float * vt = qkvt + 4096 + h * 128;
+
+        const float beta  = sigmoid_f32(ba[(size_t)t * 64 + h]);
+        const float g     = softplus_f32(ba[(size_t)t * 64 + 32 + h] + dt_b) * a_h;
+        const float decay = __expf(g);
+
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            S_reg[r].x *= decay;
+            S_reg[r].y *= decay;
+            S_reg[r].z *= decay;
+            S_reg[r].w *= decay;
+
+            float sk = S_reg[r].x * kv.x + S_reg[r].y * kv.y + S_reg[r].z * kv.z + S_reg[r].w * kv.w;
+            sk = warp_sum32(sk);
+
+            const float delta = (vt[j_base + r] - sk) * beta;
+
+            S_reg[r].x += kv.x * delta;
+            S_reg[r].y += kv.y * delta;
+            S_reg[r].z += kv.z * delta;
+            S_reg[r].w += kv.w * delta;
+
+            float oj = S_reg[r].x * qv.x + S_reg[r].y * qv.y + S_reg[r].z * qv.z + S_reg[r].w * qv.w;
+            oj = warp_sum32(oj) * q_scale;
+            if (lane == 0) {
+                raw_out[((size_t)t * 32 + h) * 128 + j_base + r] = oj;
+            }
+        }
+        if (d_state_slots) {
+            const int oslot = d_state_slots[1 + t];
+            uint2 * S_dst = reinterpret_cast<uint2 *>(
+                ssm_ring + ((size_t)oslot * 32 + h) * 128 * 128);
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                S_dst[(j_base + r) * 32 + lane] = pack_bf16x4(S_reg[r]);
+            }
+        }
+    }
+
+    if (!d_state_slots) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            S_head[(j_base + r) * 32 + lane] = pack_bf16x4(S_reg[r]);
         }
     }
 }
@@ -1632,22 +1742,29 @@ struct AttnGdnScratch {
     DeviceBuffer idx_q_d;    // [64, 4] float
     DeviceBuffer topk_hist;
     DeviceBuffer topk_state;
-    DeviceBuffer ple_gated; // also aliases gdn_raw_out (512 * 4096 <= 512 * 8192)!
+    DeviceBuffer ple_gated;  // lazily allocated ONLY when unit tests pass nullptr! (saves 32 MiB VRAM!)
     DeviceBuffer ple_norm;
-    DeviceBuffer fa_part_o;  // [4, 16, 32, 256] F32 = 2.0 MiB (Split-K Sparse FA!)
-    DeviceBuffer fa_part_ml; // [4, 16, 32] float2 = 16 KiB
+    DeviceBuffer fa_part_o;  // [8, 16, 32, 256] F32 = 4.0 MiB (Split-K Sparse FA!)
+    DeviceBuffer fa_part_ml; // [8, 16, 32] float2 = 32 KiB
     bool ready = false;
+    bool ple_fallback_ready = false;
     void ensure() {
         if (!ready) {
             idx_q_q.alloc(64 * 4 * 128 * sizeof(int8_t));
             idx_q_d.alloc(64 * 4 * sizeof(float));
             topk_hist.alloc(64 * 256 * sizeof(uint32_t));
             topk_state.alloc(64 * 4 * sizeof(uint32_t));
-            ple_gated.alloc(512 * 8192 * sizeof(float));
-            ple_norm.alloc(512 * 8192 * sizeof(float));
             fa_part_o.alloc((size_t)8 * 16 * 32 * 256 * sizeof(float));
             fa_part_ml.alloc((size_t)8 * 16 * 32 * sizeof(float2));
             ready = true;
+        }
+    }
+    void ensure_ple_fallback() {
+        ensure();
+        if (!ple_fallback_ready) {
+            ple_gated.alloc(512 * 8192 * sizeof(float));
+            ple_norm.alloc(512 * 8192 * sizeof(float));
+            ple_fallback_ready = true;
         }
     }
 };
@@ -1679,14 +1796,31 @@ void launch_gdn_delta_step_norm_gate(
     const float * ssm_dt, const float * ssm_a, const float * ssm_norm,
     float * ssm_state, BlockQ8_1 * out_q8,
     int T, float eps, hipStream_t stream, float * ssm_snaps,
-    const int32_t * d_state_slots)
+    const int32_t * d_state_slots, float * raw_out_scratch)
 {
-    g_scratch.ensure();
+    if (!raw_out_scratch) {
+        g_scratch.ensure_ple_fallback();
+        raw_out_scratch = g_scratch.ple_gated.as<float>();
+    }
     hipLaunchKernelGGL(kernel_gdn_delta_step_128wg, dim3(32, 4), dim3(128), 0, stream,
                        qkv_conv, ba, ssm_dt, ssm_a, ssm_state,
-                       g_scratch.ple_gated.as<float>(), ssm_snaps, d_state_slots, T);
+                       raw_out_scratch, ssm_snaps, d_state_slots, T);
     hipLaunchKernelGGL(kernel_gdn_norm_gate_q8, dim3(32, T), dim3(128), 0, stream,
-                       g_scratch.ple_gated.as<float>(), qkvz, ssm_norm, out_q8, eps);
+                       raw_out_scratch, qkvz, ssm_norm, out_q8, eps);
+}
+
+void launch_gdn_delta_step_norm_gate_bf16(
+    const float * qkv_conv, const float * qkvz, const float * ba,
+    const float * ssm_dt, const float * ssm_a, const float * ssm_norm,
+    uint16_t * ssm_ring_bf16, BlockQ8_1 * out_q8,
+    int T, float eps, hipStream_t stream,
+    const int32_t * d_state_slots, float * raw_out_scratch)
+{
+    hipLaunchKernelGGL(kernel_gdn_delta_step_128wg_bf16, dim3(32, 4), dim3(128), 0, stream,
+                       qkv_conv, ba, ssm_dt, ssm_a, ssm_ring_bf16,
+                       raw_out_scratch, d_state_slots, T);
+    hipLaunchKernelGGL(kernel_gdn_norm_gate_q8, dim3(32, T), dim3(128), 0, stream,
+                       raw_out_scratch, qkvz, ssm_norm, out_q8, eps);
 }
 
 void launch_qsa_qkv_prep_store(
@@ -1829,14 +1963,18 @@ void launch_ple_inject(
     const uint16_t * conv_w_f16,
     float * conv_hist, float * res_hc,
     int T, float eps, hipStream_t stream, float * conv_snaps,
-    const int32_t * d_state_slots)
+    const int32_t * d_state_slots, float * scratch_gated, float * scratch_norm)
 {
-    g_scratch.ensure();
+    if (!scratch_gated || !scratch_norm) {
+        g_scratch.ensure_ple_fallback();
+        scratch_gated = g_scratch.ple_gated.as<float>();
+        scratch_norm  = g_scratch.ple_norm.as<float>();
+    }
     hipLaunchKernelGGL(kernel_ple_gate_and_norm, dim3(4, T), dim3(256), 0, stream,
                        key, value, res_hc, norm_key_w, norm_query_w, norm_conv_w,
-                       g_scratch.ple_gated.as<float>(), g_scratch.ple_norm.as<float>(), eps);
+                       scratch_gated, scratch_norm, eps);
     hipLaunchKernelGGL(kernel_ple_dilated_conv_add, dim3(8192 / 256), dim3(256), 0, stream,
-                       g_scratch.ple_gated.as<float>(), g_scratch.ple_norm.as<float>(), conv_w_f16, conv_hist, res_hc, conv_snaps, d_state_slots, T);
+                       scratch_gated, scratch_norm, conv_w_f16, conv_hist, res_hc, conv_snaps, d_state_slots, T);
 }
 
 } // namespace qwen4
