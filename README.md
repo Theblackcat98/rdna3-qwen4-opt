@@ -19,6 +19,8 @@ RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-
 | Phase 4 Bespoke HIP Engine `256K Q4_0` MTP2 (`synth_ctx=0`) | `154.34` / — | `134.19` / — | 18,676 MiB | `+158.6%` (`+35.4% / +45.8%` vs Vulkan 256K) |
 | **Phase 4 Bespoke HIP Engine `256K Q4_0` (`250K` POPULATED!)** | **`144.48` (MTP-2) / `142.28` (DF2-4 @ 22/40 res)** | **`109.98`** / — | **18,686 MiB** | **True 250K KV populated (`+1` extra resident layer w/ DFlash2; `+3%` vs MTP-2 same-VRAM)** |
 | Phase 4 Bespoke HIP Engine `256K Q8_0` MTP2 (`0` / `250K` KV) | `127.45` / `106.17` | `102.17` / `99.26` | 18,707 MiB | `+11.8%` vs Vulkan 256K `q8_0` |
+| **Wave 2 HIP Engine (`6663c0d`) `64K Q4_0` MTP-2 (Unfilled / 85% Filled)** | **`191.75` / `181.30`** (`T=1: 110.8`) | **`177.95` / `150.63`** (`T=1: 113.4`) | **18,676 MiB** | **`+221%` (`3.21×` vs stock HIP!), `pp512 = 1,369 t/s`** |
+| **Wave 2 HIP Engine (`6663c0d`) `256K Q4_0` MTP-2 (Unfilled / 85% = `222.8K`)** | **`193.70` / `191.75`** (`T=1: 108.9 / 104.3`) | **`168.37` / `135.96`**\* (`T=1: 111.0 / 107.6`) | **18,674 MiB** | **`+221%` @ 85%-filled 256K (`T=3 trunk 11.2–11.5 ms`), `pp512 = 1,203 t/s`** |
 
 - **Fast RDNA3 WMMA Chunked Prefill (`pp` / TTFT)**: **`1,412.9 t/s`** (`512` tok) / **`1,382.9 t/s`** (`1,024` tok, `0.74 s` TTFT) / **`1,299.9 t/s`** (`4,096` tok) at `64K` and **`1,285.2 / 1,267.7 / 1,204.9 t/s`** at `256K` (`~10–11×` faster than the original `T=4` prefill!) via hardware `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32` dense & expert-grouped MoE kernels, 2-layer double-buffered `dma_stream_` PCIe streaming for non-resident MoE layers, and single-pass batched `blk.40` MTP KV warmup.
 - **Zero desktop crashes** across 120+ runs on a single display-attached RX 7900 XT (`VramGuard` enforces `>= 1.75 GiB` live physical free VRAM via `sysfs`).
@@ -100,6 +102,7 @@ cmake --build build-vulkan --target llama-server test-backend-ops -j "$(nproc)"
 ```
 
 ## Reports, Benchmarks & Roadmap
+- [**Wave 2 Optimization Report (180–194 t/s @ 64K & 256K + Physics Bottleneck Analysis)**](results/wave2-optimization-report.md)
 - [Complete Engineering Journey (Crash Forensics → Phases 0–3 → Phase 4 Bespoke HIP Engine & Server)](docs/journey.md)
 - [TODO Roadmap: 150+ t/s @ Populated 256K & 250+ t/s Paths](docs/TODO-150tps-256k.md)
 - [Phase 4 Bespoke C++20/HIP RDNA3 Engine Report](results/phase4-hip-engine-report.md)
