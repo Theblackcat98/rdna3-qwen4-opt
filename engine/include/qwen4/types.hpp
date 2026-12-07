@@ -93,6 +93,13 @@ struct BlockQ4_0 {
 };
 static_assert(sizeof(BlockQ4_0) == 18);
 
+struct BlockQ4_1 {
+    uint16_t d;      // fp16 scale
+    uint16_t m;      // fp16 min
+    uint8_t  qs[16]; // 32 x 4-bit unsigned nibbles
+};
+static_assert(sizeof(BlockQ4_1) == 20);
+
 struct BlockQ5_0 {
     uint16_t d;      // fp16 scale
     uint8_t  qh[4];  // 32 x 1-bit high bits

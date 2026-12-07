@@ -392,26 +392,40 @@ void GgufModelFile::finalize_post_load_page_cache() {
         (void)sink.load();
     };
 
-    // 2. Re-warm ONLY token_embd.weight (~410 MiB) from Shard 0
+    // 2. Re-warm ONLY token_embd.weight (~410-500 MiB) from Shard 0
     if (const auto * tok = find_tensor("token_embd.weight")) {
         touch_range(tensor_data(*tok), tok->nbytes);
     }
 
-    // 3. Pre-fault Shard 2 PLE n-gram table (~10.7 GiB) if host has ample free RAM (>= file_size + 6 GiB)
+    auto read_mem_avail_bytes = []() -> size_t {
+        std::ifstream mi("/proc/meminfo");
+        std::string k;
+        size_t kb = 0;
+        while (mi >> k >> kb) {
+            if (k == "MemAvailable:") return kb * 1024ULL;
+            mi.ignore(256, '\n');
+        }
+        return 0;
+    };
+    const size_t min_headroom = 6ULL * 1024 * 1024 * 1024;
+
+    // 3a. Single-file GGUF: if per_layer_token_embd.weight lives in Shard 0, re-warm & mark MADV_RANDOM!
+    if (const auto * ple = find_tensor("per_layer_token_embd.weight"); ple && ple->shard_idx == 0) {
+        const size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(tensor_data(*ple));
+        const uintptr_t aligned = addr & ~(pg - 1);
+        const size_t span = ple->nbytes + (addr - aligned);
+        if (read_mem_avail_bytes() >= ple->nbytes + min_headroom) {
+            (void)madvise(reinterpret_cast<void *>(aligned), span, MADV_SEQUENTIAL);
+            touch_range(tensor_data(*ple), ple->nbytes);
+        }
+        (void)madvise(reinterpret_cast<void *>(aligned), span, MADV_RANDOM);
+    }
+
+    // 3b. Multi-shard GGUF: pre-fault Shard 2+ PLE n-gram table (~10.7 GiB) if host has ample free RAM
     for (size_t si = 1; si < shards_.size(); ++si) {
         auto & sh = shards_[si];
-        size_t mem_avail_bytes = 0;
-        {
-            std::ifstream mi("/proc/meminfo");
-            std::string k;
-            size_t kb = 0;
-            while (mi >> k >> kb) {
-                if (k == "MemAvailable:") { mem_avail_bytes = kb * 1024ULL; break; }
-                mi.ignore(256, '\n');
-            }
-        }
-        const size_t min_headroom = 6ULL * 1024 * 1024 * 1024;
-        if (mem_avail_bytes >= sh.file_size + min_headroom) {
+        if (read_mem_avail_bytes() >= sh.file_size + min_headroom) {
             (void)madvise(sh.mmap_base, sh.file_size, MADV_SEQUENTIAL);
             touch_range(sh.mmap_base, sh.file_size);
         }

@@ -437,7 +437,27 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
             upload_tensor(blk_name(il, "ple_norm_key.weight"),   L.ple_norm_key);
             upload_tensor(blk_name(il, "ple_norm_query.weight"), L.ple_norm_query);
             upload_tensor(blk_name(il, "ple_norm_conv.weight"),  L.ple_norm_conv);
-            upload_tensor(blk_name(il, "ple_conv1d.weight"),     L.ple_conv1d);
+            // kernel_ple_dilated_conv_add expects F16 weights; convert BF16/F32 cleanly on load!
+            {
+                const auto & cinfo = gguf_.require_tensor(blk_name(il, "ple_conv1d.weight"));
+                const size_t total = (size_t)cinfo.ne[0] * cinfo.ne[1] * cinfo.ne[2] * cinfo.ne[3];
+                if (cinfo.type == GgmlType::F16) {
+                    upload_tensor(blk_name(il, "ple_conv1d.weight"), L.ple_conv1d);
+                } else {
+                    std::vector<uint16_t> h_f16(total);
+                    if (cinfo.type == GgmlType::BF16) {
+                        const auto * src = reinterpret_cast<const uint16_t *>(gguf_.tensor_data(cinfo));
+                        for (size_t i = 0; i < total; ++i) h_f16[i] = f32_to_fp16_cpu(bf16_to_f32_cpu(src[i]));
+                    } else if (cinfo.type == GgmlType::F32) {
+                        const auto * src = reinterpret_cast<const float *>(gguf_.tensor_data(cinfo));
+                        for (size_t i = 0; i < total; ++i) h_f16[i] = f32_to_fp16_cpu(src[i]);
+                    } else {
+                        throw std::runtime_error(std::string("Unsupported ple_conv1d.weight type: ") + ggml_type_info(cinfo.type).name);
+                    }
+                    L.ple_conv1d.alloc(total * sizeof(uint16_t));
+                    HIP_CHECK(hipMemcpy(L.ple_conv1d.ptr, h_f16.data(), total * sizeof(uint16_t), hipMemcpyHostToDevice));
+                }
+            }
         }
 
         // Upload router gate weights as FP16 (saves 41 MiB VRAM and halves router memory bandwidth!)

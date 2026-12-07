@@ -114,6 +114,20 @@ inline void dequant_row_cpu(GgmlType type, const void * src, float * dst, int n)
             return;
         }
 
+        case GgmlType::Q4_1: {
+            const auto * blk = static_cast<const BlockQ4_1 *>(src);
+            const int nb = n / 32;
+            for (int b = 0; b < nb; ++b) {
+                const float d = fp16_to_f32_cpu(blk[b].d);
+                const float m = fp16_to_f32_cpu(blk[b].m);
+                for (int j = 0; j < 16; ++j) {
+                    dst[b * 32 + j]      = d * (float)(blk[b].qs[j] & 0xF) + m;
+                    dst[b * 32 + 16 + j] = d * (float)(blk[b].qs[j] >> 4)  + m;
+                }
+            }
+            return;
+        }
+
         case GgmlType::Q5_0: {
             const auto * blk = static_cast<const BlockQ5_0 *>(src);
             const int nb = n / 32;
