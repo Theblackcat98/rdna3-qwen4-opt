@@ -38,18 +38,16 @@ cmake --build engine/build -j "$(nproc)"
 ./engine/build/test_parity
 ./engine/build/test_dflash2
 
-# OpenAI-compatible HTTP/SSE server (64K Q4_0 + DFlash2-4, port 8080, >=1.75 GiB VRAM free)
+# OpenAI-compatible HTTP/SSE server (64K Q4_0, embedded blk.40 MTP-2 — best all-around across prose, thinking & code!)
 ./engine/build/qwen4_hip_server \
   -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --dflash2 /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf \
-  --alias qwen4-35b-a3b -c 65536 --kv q4_0 --mtp 4 --draft-vocab 65536 \
+  --alias qwen4-35b-a3b -c 65536 --kv q4_0 --mtp 2 --draft-vocab 65536 \
   --vram-margin 1792 --reasoning on --reasoning-preserve --host 0.0.0.0 --port 8080
 
-# 256K long-context OpenAI server with DFlash2-4 (or omit --dflash2 & use --mtp 2 for blk.40 MTP)
+# 256K long-context OpenAI server (blk.40 MTP-2 default; add --dflash2 /path/to/dflash2.gguf --mtp 2..3 for boilerplate code or 3-bit 40/40 resident quants)
 ./engine/build/qwen4_hip_server \
   -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --dflash2 /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf \
-  --alias qwen4-35b-a3b-256k -c 262144 --kv q4_0 --mtp 4 --draft-vocab 65536 \
+  --alias qwen4-35b-a3b-256k -c 262144 --kv q4_0 --mtp 2 --draft-vocab 65536 \
   --vram-margin 1792 --reasoning on --reasoning-preserve --host 0.0.0.0 --port 8080
 
 # Raw throughput benchmarks (64K & 256K empty / 250K populated)

@@ -342,7 +342,9 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     upload_tensor("output_hc_up.weight",   d_out_hc_up_,   &out_hc_up_type_);
     upload_tensor("output.weight",         d_output_w_,    &output_type_);
 
-    if ((has_mtp || has_dflash2) && opts_.use_ic_draft_head) {
+    // Smart 64K draft head accelerates single-row blk.40 MTP; DFlash2 needs full 248K vocab for its top-16 lattice
+    // (skipping the 110 MiB duplicate draft head also gives DFlash2 +1 extra resident MoE layer!).
+    if (has_mtp && opts_.use_ic_draft_head) {
         const int dv = std::min((int)cfg.n_vocab, opts_.draft_vocab_size);
         draft_vocab_active_ = dv;
         h_draft_id_map_ = build_smart_draft_vocab_ids(first_shard_path, (int)cfg.n_vocab, dv);
@@ -648,7 +650,7 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     stats_.vram_allocated_mib    = vs.total_mib - vs.hip_free_mib;
 
     char ic_buf[32];
-    if ((has_mtp || has_dflash2) && opts_.use_ic_draft_head) {
+    if (has_mtp && opts_.use_ic_draft_head) {
         std::snprintf(ic_buf, sizeof(ic_buf), "%dK-smart", draft_vocab_active_ / 1024);
     } else {
         std::snprintf(ic_buf, sizeof(ic_buf), "248K");
