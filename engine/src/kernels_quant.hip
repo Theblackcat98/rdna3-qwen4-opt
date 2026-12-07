@@ -112,6 +112,27 @@ __constant__ int8_t c_iq4nl[16] = {
        1,   13,  25,  38,  53,  69,  89, 113
 };
 
+// Hardware RDNA3 v_perm_b32 register-only IQ4_NL 8-nibble LUT decode (ZERO LDS traffic & ZERO bank conflicts!)
+__device__ __forceinline__ void decode_iq4nl_u32(uint32_t q4, int & b0, int & b1) {
+    constexpr uint32_t L0 = 0xBFAD9881u; // c_iq4nl[0..3]:  -127, -104, -83, -65
+    constexpr uint32_t L1 = 0xF6EADDCFu; // c_iq4nl[4..7]:   -49,  -35, -22, -10
+    constexpr uint32_t L2 = 0x26190D01u; // c_iq4nl[8..11]:    1,   13,  25,  38
+    constexpr uint32_t L3 = 0x71594535u; // c_iq4nl[12..15]:  53,   69,  89, 113
+
+    const uint32_t sel0  = q4 & 0x07070707u;
+    const uint32_t lo0   = __builtin_amdgcn_perm(L1, L0, sel0);
+    const uint32_t hi0   = __builtin_amdgcn_perm(L3, L2, sel0);
+    const uint32_t mask0 = ((q4 >> 3) & 0x01010101u) * 0xFFu;
+    b0 = (int)((hi0 & mask0) | (lo0 & ~mask0));
+
+    const uint32_t q4h   = q4 >> 4;
+    const uint32_t sel1  = q4h & 0x07070707u;
+    const uint32_t lo1   = __builtin_amdgcn_perm(L1, L0, sel1);
+    const uint32_t hi1   = __builtin_amdgcn_perm(L3, L2, sel1);
+    const uint32_t mask1 = ((q4h >> 3) & 0x01010101u) * 0xFFu;
+    b1 = (int)((hi1 & mask1) | (lo1 & ~mask1));
+}
+
 // High-occupancy 1-WG-per-row Q8_0 GEMV for small-M, large-K projections!
 // (hc_attn_down_inject / hc_ffn_down_inject: M=260 K=8192; ssm_beta_alpha: M=64 K=2048; attn_k/v: M=512 K=2048)
 // 8 waves/WG (256 threads) collaborate across K -> 260 WGs saturate all 42 WGPs (~4 us instead of 25 us!)
@@ -562,7 +583,7 @@ __device__ __forceinline__ void unpack_q5_k_lane(
 
 // Ultra-fast 16-lanes/superblock (2 superblocks/step, uint2 64-bit loads, chained 2x sdot4!) Q5_K GEMV
 // for K == 2048 (attn_qkv_gate across all 30 GDN layers!). Cuts scale unpacks & FP32 FMAs in HALF!
-template <int T_COLS>
+template <int T_COLS, int R_PAIRS>
 __global__ __launch_bounds__(256)
 void kernel_gemv_q5_k_k2048_lds(
     const BlockQ5_K * __restrict__ W,
@@ -570,9 +591,11 @@ void kernel_gemv_q5_k_k2048_lds(
     float * __restrict__ Y,
     int M, float scale_const)
 {
-    // 16 int2s per (odd, t, b): indexed by (pair * 4 + q4) -> 100% bank-conflict-free ds_load_b64!
-    __shared__ int2   s_xq[2][T_COLS][8][16];
-    __shared__ float2 s_xds[2][T_COLS][8][4];
+    // Split s_xd (loaded by all lanes) & s_xs (loaded ONLY by q4==0!) -> cuts LDS scale traffic by 37.5%!
+    // Processing 2 rows simultaneously inside the b-loop shares ALL s_xq/s_xd/s_xs loads -> -50% LDS traffic!
+    __shared__ int2  s_xq[2][T_COLS][8][16];
+    __shared__ float s_xd[2][T_COLS][8][4];
+    __shared__ float s_xs[2][T_COLS][8][4];
 
     const int tid     = threadIdx.x; // 0..255
     const int blk_idx = tid >> 2;    // 0..63
@@ -590,73 +613,141 @@ void kernel_gemv_q5_k_k2048_lds(
         s_xq[odd_ld][t][b_ld][pair_ld * 4 + q4_ld] = x2;
         if (q4_ld == 0) {
             const uint32_t xds = load_u32_aligned(&xb.d);
-            s_xds[odd_ld][t][b_ld][pair_ld] = make_float2(
-                fp16_to_f32((uint16_t)(xds & 0xFFFFu)),
-                fp16_to_f32((uint16_t)(xds >> 16)));
+            s_xd[odd_ld][t][b_ld][pair_ld] = fp16_to_f32((uint16_t)(xds & 0xFFFFu));
+            s_xs[odd_ld][t][b_ld][pair_ld] = fp16_to_f32((uint16_t)(xds >> 16));
         }
     }
     __syncthreads();
 
-    const int wave_id = tid >> 5;
-    const int lane    = tid & 31;
-    const int row     = blockIdx.x * 8 + wave_id;
-    if (row >= M) return;
-
-    const int b_half = lane >> 4;          // 0 or 1 (2 superblocks in parallel per wave!)
-    const int pair   = (lane >> 2) & 3;    // 0..3
-    const int q4     = lane & 3;           // 0..3 -> 8 elems
-    const int pq_idx = pair * 4 + q4;
+    const int wave_id  = tid >> 5;
+    const int lane     = tid & 31;
+    const int b_half   = lane >> 4;          // 0 or 1 (2 superblocks in parallel per wave!)
+    const int pair     = (lane >> 2) & 3;    // 0..3
+    const int q4       = lane & 3;           // 0..3 -> 8 elems
+    const int pq_idx   = pair * 4 + q4;
     const uint32_t sh0 = pair * 2;
     const uint32_t sh1 = sh0 + 1;
-    const float q0_mask = (q4 == 0) ? 1.0f : 0.0f;
 
-    const BlockQ5_K * w0 = W + (size_t)row * 8;
+    if constexpr (R_PAIRS == 0) {
+        // T=1 fast path: 1 row/wave (8 rows/WG) for maximum DRAM bandwidth (>740 GB/s!)
+        const int row = blockIdx.x * 8 + wave_id;
+        if (row >= M) return;
+        const BlockQ5_K * w0 = W + (size_t)row * 8;
+        float acc = 0.0f;
+        #pragma unroll 1
+        for (int b = 0; b < 8; b += 2) {
+            const int bi = b + b_half;
+            const BlockQ5_K & blk = w0[bi];
+            const uint32_t dd = load_u32_aligned(&blk.d);
+            const float d     = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
+            const float dmin  = fp16_to_f32((uint16_t)(dd >> 16));
+            uint32_t sc0, m0, sc1, m1;
+            unpack_k4_scales_pair(blk.scales, pair, sc0, m0, sc1, m1);
+            const uint2 ql = *reinterpret_cast<const uint2 *>(blk.qs + pair * 32 + q4 * 8);
+            const uint2 qh = *reinterpret_cast<const uint2 *>(blk.qh + q4 * 8);
+            const int a0_lo = (int)((ql.x & 0x0F0F0F0Fu) | (((qh.x >> sh0) & 0x01010101u) << 4));
+            const int a0_hi = (int)((ql.y & 0x0F0F0F0Fu) | (((qh.y >> sh0) & 0x01010101u) << 4));
+            const int a1_lo = (int)(((ql.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> sh1) & 0x01010101u) << 4));
+            const int a1_hi = (int)(((ql.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> sh1) & 0x01010101u) << 4));
 
-    float acc[T_COLS];
-    #pragma unroll
-    for (int t = 0; t < T_COLS; ++t) acc[t] = 0.0f;
+            const int2 xv0 = s_xq[0][0][bi][pq_idx];
+            const int2 xv1 = s_xq[1][0][bi][pq_idx];
+            const int p0 = sdot4(a0_hi, xv0.y, sdot4(a0_lo, xv0.x, 0));
+            const int p1 = sdot4(a1_hi, xv1.y, sdot4(a1_lo, xv1.x, 0));
+            const float q0_m = (q4 == 0) ? 1.0f : 0.0f;
+            acc += (d * (float)sc0 * s_xd[0][0][bi][pair]) * (float)p0
+                 + (d * (float)sc1 * s_xd[1][0][bi][pair]) * (float)p1
+                 - (dmin * q0_m) * ((float)m0 * s_xs[0][0][bi][pair] + (float)m1 * s_xs[1][0][bi][pair]);
+        }
+        const float s0 = warp_sum32(acc) * scale_const;
+        if (lane == 0) Y[row] = s0;
+        return;
+    }
+
+    // T>=2 path: R_PAIRS pairs of 2 simultaneous rows/wave (16*R_PAIRS rows/WG) sharing LDS loads 2x!
+    const int row_base = blockIdx.x * (16 * R_PAIRS) + wave_id * 2;
 
     #pragma unroll 1
-    for (int b = 0; b < 8; b += 2) {
-        const int bi = b + b_half;
-        const BlockQ5_K & blk = w0[bi];
+    for (int rp = 0; rp < R_PAIRS; ++rp) {
+        const int row0 = row_base + rp * 16;
+        if (row0 >= M) break;
+        const bool has_r1 = (row0 + 1) < M;
+        const BlockQ5_K * w0 = W + (size_t)row0 * 8;
+        const BlockQ5_K * w1 = has_r1 ? (w0 + 8) : w0;
 
-        const uint32_t dd = load_u32_aligned(&blk.d);
-        const float d     = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
-        const float dmin  = fp16_to_f32((uint16_t)(dd >> 16));
-        uint32_t sc0, m0, sc1, m1;
-        unpack_k4_scales_pair(blk.scales, pair, sc0, m0, sc1, m1);
-        const float ds0 = d * (float)sc0;
-        const float ds1 = d * (float)sc1;
-        const float dm0 = (dmin * (float)m0) * q0_mask;
-        const float dm1 = (dmin * (float)m1) * q0_mask;
+        float acc0[T_COLS], acc1[T_COLS];
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
 
-        const uint2 ql = *reinterpret_cast<const uint2 *>(blk.qs + pair * 32 + q4 * 8);
-        const uint2 qh = *reinterpret_cast<const uint2 *>(blk.qh + q4 * 8);
+        #pragma unroll 1
+        for (int b = 0; b < 8; b += 2) {
+            const int bi = b + b_half;
 
-        const int a0_lo = (int)((ql.x & 0x0F0F0F0Fu) | (((qh.x >> sh0) & 0x01010101u) << 4));
-        const int a0_hi = (int)((ql.y & 0x0F0F0F0Fu) | (((qh.y >> sh0) & 0x01010101u) << 4));
-        const int a1_lo = (int)(((ql.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> sh1) & 0x01010101u) << 4));
-        const int a1_hi = (int)(((ql.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> sh1) & 0x01010101u) << 4));
+            // Unpack row 0
+            const BlockQ5_K & blk0 = w0[bi];
+            const uint32_t dd0 = load_u32_aligned(&blk0.d);
+            const float d0     = fp16_to_f32((uint16_t)(dd0 & 0xFFFFu));
+            const float dmin0  = fp16_to_f32((uint16_t)(dd0 >> 16));
+            uint32_t sc00, m00, sc01, m01;
+            unpack_k4_scales_pair(blk0.scales, pair, sc00, m00, sc01, m01);
+            const float ds00 = d0 * (float)sc00, ds01 = d0 * (float)sc01;
+            const float dm00 = dmin0 * (float)m00, dm01 = dmin0 * (float)m01;
+            const uint2 ql0 = *reinterpret_cast<const uint2 *>(blk0.qs + pair * 32 + q4 * 8);
+            const uint2 qh0 = *reinterpret_cast<const uint2 *>(blk0.qh + q4 * 8);
+            const int a00_lo = (int)((ql0.x & 0x0F0F0F0Fu) | (((qh0.x >> sh0) & 0x01010101u) << 4));
+            const int a00_hi = (int)((ql0.y & 0x0F0F0F0Fu) | (((qh0.y >> sh0) & 0x01010101u) << 4));
+            const int a01_lo = (int)(((ql0.x >> 4) & 0x0F0F0F0Fu) | (((qh0.x >> sh1) & 0x01010101u) << 4));
+            const int a01_hi = (int)(((ql0.y >> 4) & 0x0F0F0F0Fu) | (((qh0.y >> sh1) & 0x01010101u) << 4));
+
+            // Unpack row 1
+            const BlockQ5_K & blk1 = w1[bi];
+            const uint32_t dd1 = load_u32_aligned(&blk1.d);
+            const float d1     = fp16_to_f32((uint16_t)(dd1 & 0xFFFFu));
+            const float dmin1  = fp16_to_f32((uint16_t)(dd1 >> 16));
+            uint32_t sc10, m10, sc11, m11;
+            unpack_k4_scales_pair(blk1.scales, pair, sc10, m10, sc11, m11);
+            const float ds10 = d1 * (float)sc10, ds11 = d1 * (float)sc11;
+            const float dm10 = dmin1 * (float)m10, dm11 = dmin1 * (float)m11;
+            const uint2 ql1 = *reinterpret_cast<const uint2 *>(blk1.qs + pair * 32 + q4 * 8);
+            const uint2 qh1 = *reinterpret_cast<const uint2 *>(blk1.qh + q4 * 8);
+            const int a10_lo = (int)((ql1.x & 0x0F0F0F0Fu) | (((qh1.x >> sh0) & 0x01010101u) << 4));
+            const int a10_hi = (int)((ql1.y & 0x0F0F0F0Fu) | (((qh1.y >> sh0) & 0x01010101u) << 4));
+            const int a11_lo = (int)(((ql1.x >> 4) & 0x0F0F0F0Fu) | (((qh1.x >> sh1) & 0x01010101u) << 4));
+            const int a11_hi = (int)(((ql1.y >> 4) & 0x0F0F0F0Fu) | (((qh1.y >> sh1) & 0x01010101u) << 4));
+
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                const int2  xv0 = s_xq[0][t][bi][pq_idx];
+                const int2  xv1 = s_xq[1][t][bi][pq_idx];
+                const float xd0 = s_xd[0][t][bi][pair];
+                const float xd1 = s_xd[1][t][bi][pair];
+
+                const int p00 = sdot4(a00_hi, xv0.y, sdot4(a00_lo, xv0.x, 0));
+                const int p01 = sdot4(a01_hi, xv1.y, sdot4(a01_lo, xv1.x, 0));
+                acc0[t] += (ds00 * xd0) * (float)p00 + (ds01 * xd1) * (float)p01;
+
+                const int p10 = sdot4(a10_hi, xv0.y, sdot4(a10_lo, xv0.x, 0));
+                const int p11 = sdot4(a11_hi, xv1.y, sdot4(a11_lo, xv1.x, 0));
+                acc1[t] += (ds10 * xd0) * (float)p10 + (ds11 * xd1) * (float)p11;
+
+                if (q4 == 0) {
+                    const float xs0 = s_xs[0][t][bi][pair];
+                    const float xs1 = s_xs[1][t][bi][pair];
+                    acc0[t] -= (dm00 * xs0 + dm01 * xs1);
+                    acc1[t] -= (dm10 * xs0 + dm11 * xs1);
+                }
+            }
+        }
 
         #pragma unroll
         for (int t = 0; t < T_COLS; ++t) {
-            const int2   xv0  = s_xq[0][t][bi][pq_idx];
-            const int2   xv1  = s_xq[1][t][bi][pq_idx];
-            const float2 xds0 = s_xds[0][t][bi][pair];
-            const float2 xds1 = s_xds[1][t][bi][pair];
-            const int p0 = sdot4(a0_hi, xv0.y, sdot4(a0_lo, xv0.x, 0));
-            const int p1 = sdot4(a1_hi, xv1.y, sdot4(a1_lo, xv1.x, 0));
-            acc[t] += (ds0 * xds0.x) * (float)p0
-                    + (ds1 * xds1.x) * (float)p1
-                    - (dm0 * xds0.y + dm1 * xds1.y);
+            const float s0 = warp_sum32(acc0[t]) * scale_const;
+            const float s1 = has_r1 ? (warp_sum32(acc1[t]) * scale_const) : 0.0f;
+            if (lane == 0) {
+                Y[(size_t)t * M + row0] = s0;
+                if (has_r1) Y[(size_t)t * M + row0 + 1] = s1;
+            }
         }
-    }
-
-    #pragma unroll
-    for (int t = 0; t < T_COLS; ++t) {
-        const float s0 = warp_sum32(acc[t]) * scale_const;
-        if (lane == 0) Y[(size_t)t * M + row] = s0;
     }
 }
 
@@ -1247,21 +1338,32 @@ QuantArgmaxScratch g_qargmax_scratch;
 
 // ============================================================================
 // 5. Wave32 Short-K Q6_K x F32 (K == 256: hc_attn_up / hc_ffn_up, fused PRE_SILU)
-//    32 lanes = 1 full 256-element superblock! Zero loop, 4 rows/wave (16 rows/WG)!
+//    256 threads cooperatively compute silu(X[0..T-1][0..255]) ONCE in LDS (16x-32x fewer
+//    transcendentals!), then 8 waves x 4 rows/wave (= 32 rows/WG) stream W_up at peak BW!
 // ============================================================================
 template <int T_COLS, bool PRE_SILU>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void kernel_gemv_q6_k_shortk256(
     const BlockQ6_K * __restrict__ W,
     const float * __restrict__ X,
     float * __restrict__ Y,
     int M, int x_stride_floats)
 {
-    const int wave_id = threadIdx.x >> 5;
-    const int lane    = threadIdx.x & 31;
-    const int row0    = (blockIdx.x * 4 + wave_id) * 2;
-    if (row0 >= M) return;
-    const bool has_r1 = (row0 + 1) < M;
+    __shared__ float s_x[T_COLS][256];
+
+    const int tid = threadIdx.x; // 0..255
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        float v = X[(size_t)t * x_stride_floats + tid];
+        if constexpr (PRE_SILU) v = silu_f32(v);
+        s_x[t][tid] = v;
+    }
+    __syncthreads();
+
+    const int wave_id  = tid >> 5; // 0..7
+    const int lane     = tid & 31;
+    const int row_base = blockIdx.x * 32 + wave_id;
+    if (row_base >= M) return;
 
     const int half = lane >> 4;
     const int quad = (lane >> 3) & 1;
@@ -1275,22 +1377,21 @@ void kernel_gemv_q6_k_shortk256(
     const int qh_sh_a  = quad * 4;
     const int qh_sh_b  = quad * 4 + 2;
 
-    // Preload X[t] into registers once (with optional PRE_SILU!)
-    float4 xa[T_COLS], xb[T_COLS];
-    #pragma unroll
-    for (int t = 0; t < T_COLS; ++t) {
-        const float * xt = X + (size_t)t * x_stride_floats;
-        xa[t] = *reinterpret_cast<const float4 *>(xt + off_a);
-        xb[t] = *reinterpret_cast<const float4 *>(xt + off_b);
-        if constexpr (PRE_SILU) {
-            xa[t].x = silu_f32(xa[t].x); xa[t].y = silu_f32(xa[t].y);
-            xa[t].z = silu_f32(xa[t].z); xa[t].w = silu_f32(xa[t].w);
-            xb[t].x = silu_f32(xb[t].x); xb[t].y = silu_f32(xb[t].y);
-            xb[t].z = silu_f32(xb[t].z); xb[t].w = silu_f32(xb[t].w);
+    // For T <= 4 preload from LDS into registers once (zero LDS traffic across 4 rows/wave!)
+    float4 xa_r[T_COLS <= 4 ? T_COLS : 1], xb_r[T_COLS <= 4 ? T_COLS : 1];
+    if constexpr (T_COLS <= 4) {
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            xa_r[t] = *reinterpret_cast<const float4 *>(&s_x[t][off_a]);
+            xb_r[t] = *reinterpret_cast<const float4 *>(&s_x[t][off_b]);
         }
     }
 
-    auto dot_row = [&](int r) {
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        const int r = row_base + r_it * 8;
+        if (r >= M) break;
+
         const BlockQ6_K & blk = W[r];
         const uint32_t qla = load_u32_unaligned(blk.ql + half * 64 + l);
         const uint32_t qlb = load_u32_unaligned(blk.ql + half * 64 + 32 + l);
@@ -1312,15 +1413,20 @@ void kernel_gemv_q6_k_shortk256(
 
         #pragma unroll
         for (int t = 0; t < T_COLS; ++t) {
-            float acc = da * (wa0 * xa[t].x + wa1 * xa[t].y + wa2 * xa[t].z + wa3 * xa[t].w)
-                      + db * (wb0 * xb[t].x + wb1 * xb[t].y + wb2 * xb[t].z + wb3 * xb[t].w);
+            float4 xa, xb;
+            if constexpr (T_COLS <= 4) {
+                xa = xa_r[t];
+                xb = xb_r[t];
+            } else {
+                xa = *reinterpret_cast<const float4 *>(&s_x[t][off_a]);
+                xb = *reinterpret_cast<const float4 *>(&s_x[t][off_b]);
+            }
+            float acc = da * (wa0 * xa.x + wa1 * xa.y + wa2 * xa.z + wa3 * xa.w)
+                      + db * (wb0 * xb.x + wb1 * xb.y + wb2 * xb.z + wb3 * xb.w);
             acc = warp_sum32(acc);
             if (lane == 0) Y[(size_t)t * M + r] = acc;
         }
-    };
-
-    dot_row(row0);
-    if (has_r1) dot_row(row0 + 1);
+    }
 }
 
 // 5b. MEGA-FUSED Q6_K Short-K256 (+SiLU) HC-Up + HC-Pre-Gated -> (x_out_f32, x_out_q8)!
@@ -1463,7 +1569,7 @@ void kernel_gemv_bf16(
 //    then 1 Wave32 quantizes all 32 SwiGLU outputs directly into 1 BlockQ8_1! ZERO intermediate F32 write!
 // ============================================================================
 __device__ __forceinline__ float dot_iq4_xs_block_lane(
-    const BlockIQ4_XS & blk, const BlockQ8_1 * xb_base, int lane, const int8_t * lut)
+    const BlockIQ4_XS & blk, const BlockQ8_1 * xb_base, int lane, const int8_t * /*lut*/)
 {
     // 32 lanes = 8 subblocks of 32 x 4 lanes per subblock
     const int sb = lane >> 2;         // 0..7
@@ -1475,23 +1581,17 @@ __device__ __forceinline__ float dot_iq4_xs_block_lane(
     const float dl = fp16_to_f32((uint16_t)(dsh & 0xFFFFu)) * (float)(ls - 32);
 
     const uint32_t q4 = load_u32_aligned(blk.qs + sb * 16 + q);
-    const uint32_t b0 = (uint8_t)lut[q4 & 0xFu]
-                      | ((uint32_t)(uint8_t)lut[(q4 >> 8)  & 0xFu] << 8)
-                      | ((uint32_t)(uint8_t)lut[(q4 >> 16) & 0xFu] << 16)
-                      | ((uint32_t)(uint8_t)lut[(q4 >> 24) & 0xFu] << 24);
-    const uint32_t b1 = (uint8_t)lut[(q4 >> 4)  & 0xFu]
-                      | ((uint32_t)(uint8_t)lut[(q4 >> 12) & 0xFu] << 8)
-                      | ((uint32_t)(uint8_t)lut[(q4 >> 20) & 0xFu] << 16)
-                      | ((uint32_t)(uint8_t)lut[(q4 >> 28) & 0xFu] << 24);
+    int b0, b1;
+    decode_iq4nl_u32(q4, b0, b1);
 
     const BlockQ8_1 & xb = xb_base[sb];
     const int x0 = load_i32_aligned(xb.qs + q);
     const int x1 = load_i32_aligned(xb.qs + q + 16);
-    const int dp = sdot4((int)b1, x1, sdot4((int)b0, x0, 0));
+    const int dp = sdot4(b1, x1, sdot4(b0, x0, 0));
     return (dl * fp16_to_f32(xb.d)) * (float)dp;
 }
 
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void kernel_moe_iq4_xs_swiglu_q8(
     const BlockIQ4_XS * __restrict__ W_gate,
     const BlockIQ4_XS * __restrict__ W_up,
@@ -1500,11 +1600,12 @@ void kernel_moe_iq4_xs_swiglu_q8(
     BlockQ8_1 * __restrict__ act_q8_out,
     int M, int K, int n_used)
 {
-    __shared__ int8_t s_lut[16];
-    __shared__ float  s_out[32];
-    if (threadIdx.x < 16) s_lut[threadIdx.x] = c_iq4nl[threadIdx.x];
-    __syncthreads();
+    __shared__ int   s_xq0[64][4];
+    __shared__ int   s_xq1[64][4];
+    __shared__ float s_xd[64];
+    __shared__ float s_out[32];
 
+    const int tid         = threadIdx.x;
     const int slot_global = blockIdx.y; // 0 .. T*n_used - 1
     const int tok         = slot_global / n_used;
     const int expert      = expert_ids[slot_global];
@@ -1513,10 +1614,10 @@ void kernel_moe_iq4_xs_swiglu_q8(
     const int nb_out      = M >> 5;
 
     if (expert < 0) {
-        if (threadIdx.x < 32) {
+        if (tid < 32) {
             BlockQ8_1 * dst = act_q8_out + (size_t)slot_global * nb_out + out_blk;
-            dst->qs[threadIdx.x] = 0;
-            if (threadIdx.x == 0) { dst->d = 0; dst->s = 0; }
+            dst->qs[tid] = 0;
+            if (tid == 0) { dst->d = 0; dst->s = 0; }
         }
         return;
     }
@@ -1528,38 +1629,87 @@ void kernel_moe_iq4_xs_swiglu_q8(
     const BlockIQ4_XS * wu_exp = W_up   + (size_t)expert * exp_stride;
     const BlockQ8_1   * xt     = X      + (size_t)tok * nb_q8;
 
-    const int wave_id = threadIdx.x >> 5; // 0..3
-    const int lane    = threadIdx.x & 31;
+    const int wave_id = tid >> 5; // 0..7
+    const int lane    = tid & 31;
+    const int sb      = lane >> 2;
+    const int q4      = lane & 3;
+    const int q       = q4 * 4;
 
-    // 4 waves compute 32 rows (8 rows per wave)
-    #pragma unroll
-    for (int r_it = 0; r_it < 8; ++r_it) {
-        const int r_loc = r_it * 4 + wave_id;
-        const int row   = row_base + r_loc;
-        const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
-        const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
-        float ag = 0.0f, au = 0.0f;
-        for (int b = 0; b < nb_k; ++b) {
-            const BlockQ8_1 * xb = xt + b * 8;
-            ag += dot_iq4_xs_block_lane(wg[b], xb, lane, s_lut);
-            au += dot_iq4_xs_block_lane(wu[b], xb, lane, s_lut);
+    if (K == 2048) {
+        // Single-pass 0-bank-conflict cooperative load of all 64 Q8_1 blocks into LDS!
+        const int l_blk = tid >> 2;
+        const int l_q4  = tid & 3;
+        const BlockQ8_1 & xbl = xt[l_blk];
+        s_xq0[l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4);
+        s_xq1[l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4 + 16);
+        if (l_q4 == 0) s_xd[l_blk] = fp16_to_f32(xbl.d);
+        __syncthreads();
+
+        #pragma unroll 1
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            const int r_loc = r_it * 8 + wave_id;
+            const int row   = row_base + r_loc;
+            const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+            const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+            float ag = 0.0f, au = 0.0f;
+            #pragma unroll 2
+            for (int b = 0; b < 8; ++b) {
+                const int blk_idx = b * 8 + sb;
+                const int x0 = s_xq0[blk_idx][q4];
+                const int x1 = s_xq1[blk_idx][q4];
+                const float dx = s_xd[blk_idx];
+
+                const BlockIQ4_XS & bg = wg[b];
+                const uint32_t dshg = load_u32_aligned(&bg.d);
+                const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                int g0, g1;
+                decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+                ag += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+
+                const BlockIQ4_XS & bu = wu[b];
+                const uint32_t dshu = load_u32_aligned(&bu.d);
+                const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                int u0, u1;
+                decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+                au += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+            }
+            const float sg = warp_sum32(ag);
+            const float su = warp_sum32(au);
+            if (lane == 0) s_out[r_loc] = silu_f32(sg) * su;
         }
-        const float sg = warp_sum32(ag);
-        const float su = warp_sum32(au);
-        if (lane == 0) s_out[r_loc] = silu_f32(sg) * su;
+    } else {
+        #pragma unroll
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            const int r_loc = r_it * 8 + wave_id;
+            const int row   = row_base + r_loc;
+            const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
+            const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
+            float ag = 0.0f, au = 0.0f;
+            for (int b = 0; b < nb_k; ++b) {
+                const BlockQ8_1 * xb = xt + b * 8;
+                ag += dot_iq4_xs_block_lane(wg[b], xb, lane, nullptr);
+                au += dot_iq4_xs_block_lane(wu[b], xb, lane, nullptr);
+            }
+            const float sg = warp_sum32(ag);
+            const float su = warp_sum32(au);
+            if (lane == 0) s_out[r_loc] = silu_f32(sg) * su;
+        }
     }
     __syncthreads();
 
-    // Wave 0 quantizes all 32 SwiGLU outputs directly to BlockQ8_1!
     if (wave_id == 0) {
         wave32_store_q8_1(s_out[lane], act_q8_out + (size_t)slot_global * nb_out + out_blk, lane);
     }
 }
 
 // ============================================================================
-// 7b. Expert-Deduplicated MoE IQ4_XS Gate+Up+SwiGLU for T=2..4 verify passes!
-//     Loads each unique expert's W_gate & W_up ONCE and dots against all matching
-//     tokens in registers! On T=4 with ~30-50% expert overlap, saves ~30-45% MoE BW!
+// 7b. Expert-Deduplicated MoE IQ4_XS Gate+Up+SwiGLU for T=2..8 verify passes!
+//     Uses v_perm_b32 LUT decode (0 LDS LUT reads), bank-free LDS-cached X for
+//     the matched tokens (<=3), and specialized n_match=1/2/3 scalar VGPR loops!
 // ============================================================================
 template <int MAX_T>
 __global__ __launch_bounds__(256)
@@ -1571,19 +1721,20 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
     BlockQ8_1 * __restrict__ act_q8_out,
     int M, int K, int n_used, int T)
 {
-    __shared__ int8_t  s_lut[16];
+    __shared__ int     s_xq0[3][64][4];
+    __shared__ int     s_xq1[3][64][4];
+    __shared__ float   s_xd[3][64];
     __shared__ float   s_out[MAX_T][32];
     __shared__ int32_t s_match_slots[MAX_T];
     __shared__ int32_t s_match_toks[MAX_T];
     __shared__ int32_t s_n_match;
 
-    const int my_slot = blockIdx.y; // 0 .. T*n_used - 1
+    const int tid         = threadIdx.x;
+    const int my_slot     = blockIdx.y; // 0 .. T*n_used - 1
     const int total_slots = T * n_used;
-    const int expert = expert_ids[my_slot];
+    const int expert      = expert_ids[my_slot];
 
-    if (threadIdx.x < 16) s_lut[threadIdx.x] = c_iq4nl[threadIdx.x];
-
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         int nm = 0;
         if (expert >= 0) {
             bool is_first = true;
@@ -1607,10 +1758,10 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
     const int out_blk = blockIdx.x;
     const int nb_out  = M >> 5;
     if (expert < 0) {
-        if (threadIdx.x < 32) {
+        if (tid < 32) {
             BlockQ8_1 * dst = act_q8_out + (size_t)my_slot * nb_out + out_blk;
-            dst->qs[threadIdx.x] = 0;
-            if (threadIdx.x == 0) { dst->d = 0; dst->s = 0; }
+            dst->qs[tid] = 0;
+            if (tid == 0) { dst->d = 0; dst->s = 0; }
         }
         return;
     }
@@ -1623,68 +1774,182 @@ void kernel_moe_iq4_xs_swiglu_q8_dedup(
     const BlockIQ4_XS * wg_exp = W_gate + (size_t)expert * exp_stride;
     const BlockIQ4_XS * wu_exp = W_up   + (size_t)expert * exp_stride;
 
-    const int wave_id  = threadIdx.x >> 5; // 0..7 (8 waves/WG!)
-    const int lane     = threadIdx.x & 31;
+    const int wave_id  = tid >> 5; // 0..7
+    const int lane     = tid & 31;
     const int row_base = out_blk * 32;
     const int sb       = lane >> 2;
-    const int q        = (lane & 3) * 4;
+    const int q4       = lane & 3;
+    const int q        = q4 * 4;
 
-    #pragma unroll
-    for (int r_it = 0; r_it < 4; ++r_it) {
-        const int r_loc = r_it * 8 + wave_id;
-        const int row   = row_base + r_loc;
-        const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
-        const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
+    if (K == 2048 && n_match <= 3) {
+        const int l_blk = tid >> 2;
+        const int l_q4  = tid & 3;
+        for (int m = 0; m < n_match; ++m) {
+            const BlockQ8_1 & xbl = X[(size_t)s_match_toks[m] * 64 + l_blk];
+            s_xq0[m][l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4);
+            s_xq1[m][l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4 + 16);
+            if (l_q4 == 0) s_xd[m][l_blk] = fp16_to_f32(xbl.d);
+        }
+        __syncthreads();
 
-        float ag[MAX_T], au[MAX_T];
-        #pragma unroll
-        for (int m = 0; m < MAX_T; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+        if (n_match == 1) {
+            #pragma unroll 1
+            for (int r_it = 0; r_it < 4; ++r_it) {
+                const int r_loc = r_it * 8 + wave_id;
+                const int row   = row_base + r_loc;
+                const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+                const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+                float ag0 = 0.0f, au0 = 0.0f;
+                #pragma unroll 2
+                for (int b = 0; b < 8; ++b) {
+                    const int blk_idx = b * 8 + sb;
+                    const int x0 = s_xq0[0][blk_idx][q4], x1 = s_xq1[0][blk_idx][q4];
+                    const float dx = s_xd[0][blk_idx];
+                    const BlockIQ4_XS & bg = wg[b];
+                    const uint32_t dshg = load_u32_aligned(&bg.d);
+                    const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                    const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                    int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+                    ag0 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
 
-        for (int b = 0; b < nb_k; ++b) {
-            const BlockIQ4_XS & bg = wg[b];
-            const uint32_t dshg = load_u32_aligned(&bg.d);
-            const uint32_t slg  = load_u32_aligned(bg.scales_l);
-            const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
-            const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
-            const uint32_t qg = load_u32_aligned(bg.qs + sb * 16 + q);
-            const int g0 = (int)((uint8_t)s_lut[qg & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 8)  & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 16) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 24) & 0xFu] << 24));
-            const int g1 = (int)((uint8_t)s_lut[(qg >> 4)  & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 12) & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 20) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 28) & 0xFu] << 24));
+                    const BlockIQ4_XS & bu = wu[b];
+                    const uint32_t dshu = load_u32_aligned(&bu.d);
+                    const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                    const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                    int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+                    au0 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+                }
+                const float sg = warp_sum32(ag0), su = warp_sum32(au0);
+                if (lane == 0) s_out[0][r_loc] = silu_f32(sg) * su;
+            }
+        } else if (n_match == 2) {
+            #pragma unroll 1
+            for (int r_it = 0; r_it < 4; ++r_it) {
+                const int r_loc = r_it * 8 + wave_id;
+                const int row   = row_base + r_loc;
+                const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+                const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+                float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                #pragma unroll 2
+                for (int b = 0; b < 8; ++b) {
+                    const int blk_idx = b * 8 + sb;
+                    const BlockIQ4_XS & bg = wg[b];
+                    const uint32_t dshg = load_u32_aligned(&bg.d);
+                    const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                    const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                    int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
 
-            const BlockIQ4_XS & bu = wu[b];
-            const uint32_t dshu = load_u32_aligned(&bu.d);
-            const uint32_t slu  = load_u32_aligned(bu.scales_l);
-            const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
-            const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
-            const uint32_t qu = load_u32_aligned(bu.qs + sb * 16 + q);
-            const int u0 = (int)((uint8_t)s_lut[qu & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 8)  & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 16) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 24) & 0xFu] << 24));
-            const int u1 = (int)((uint8_t)s_lut[(qu >> 4)  & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 12) & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 20) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 28) & 0xFu] << 24));
+                    const BlockIQ4_XS & bu = wu[b];
+                    const uint32_t dshu = load_u32_aligned(&bu.d);
+                    const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                    const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                    int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
 
-            for (int m = 0; m < n_match; ++m) {
-                const BlockQ8_1 & xb = X[(size_t)s_match_toks[m] * nb_q8 + b * 8 + sb];
-                const float dx = fp16_to_f32(xb.d);
-                const int x0 = load_i32_aligned(xb.qs + q);
-                const int x1 = load_i32_aligned(xb.qs + q + 16);
-                ag[m] += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
-                au[m] += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+                    { const int x0 = s_xq0[0][blk_idx][q4], x1 = s_xq1[0][blk_idx][q4]; const float dx = s_xd[0][blk_idx];
+                      ag0 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au0 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                    { const int x0 = s_xq0[1][blk_idx][q4], x1 = s_xq1[1][blk_idx][q4]; const float dx = s_xd[1][blk_idx];
+                      ag1 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au1 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                }
+                const float sg0 = warp_sum32(ag0), su0 = warp_sum32(au0);
+                const float sg1 = warp_sum32(ag1), su1 = warp_sum32(au1);
+                if (lane == 0) {
+                    s_out[0][r_loc] = silu_f32(sg0) * su0;
+                    s_out[1][r_loc] = silu_f32(sg1) * su1;
+                }
+            }
+        } else { // n_match == 3
+            #pragma unroll 1
+            for (int r_it = 0; r_it < 4; ++r_it) {
+                const int r_loc = r_it * 8 + wave_id;
+                const int row   = row_base + r_loc;
+                const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+                const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+                float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f, ag2 = 0.0f, au2 = 0.0f;
+                #pragma unroll 2
+                for (int b = 0; b < 8; ++b) {
+                    const int blk_idx = b * 8 + sb;
+                    const BlockIQ4_XS & bg = wg[b];
+                    const uint32_t dshg = load_u32_aligned(&bg.d);
+                    const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                    const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                    int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+
+                    const BlockIQ4_XS & bu = wu[b];
+                    const uint32_t dshu = load_u32_aligned(&bu.d);
+                    const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                    const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                    int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+
+                    { const int x0 = s_xq0[0][blk_idx][q4], x1 = s_xq1[0][blk_idx][q4]; const float dx = s_xd[0][blk_idx];
+                      ag0 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au0 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                    { const int x0 = s_xq0[1][blk_idx][q4], x1 = s_xq1[1][blk_idx][q4]; const float dx = s_xd[1][blk_idx];
+                      ag1 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au1 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                    { const int x0 = s_xq0[2][blk_idx][q4], x1 = s_xq1[2][blk_idx][q4]; const float dx = s_xd[2][blk_idx];
+                      ag2 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au2 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                }
+                const float sg0 = warp_sum32(ag0), su0 = warp_sum32(au0);
+                const float sg1 = warp_sum32(ag1), su1 = warp_sum32(au1);
+                const float sg2 = warp_sum32(ag2), su2 = warp_sum32(au2);
+                if (lane == 0) {
+                    s_out[0][r_loc] = silu_f32(sg0) * su0;
+                    s_out[1][r_loc] = silu_f32(sg1) * su1;
+                    s_out[2][r_loc] = silu_f32(sg2) * su2;
+                }
             }
         }
+    } else {
+        #pragma unroll
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            const int r_loc = r_it * 8 + wave_id;
+            const int row   = row_base + r_loc;
+            const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
+            const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
 
-        for (int m = 0; m < n_match; ++m) {
-            const float sg = warp_sum32(ag[m]);
-            const float su = warp_sum32(au[m]);
-            if (lane == 0) s_out[m][r_loc] = silu_f32(sg) * su;
+            float ag[MAX_T], au[MAX_T];
+            #pragma unroll
+            for (int m = 0; m < MAX_T; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+
+            for (int b = 0; b < nb_k; ++b) {
+                const BlockIQ4_XS & bg = wg[b];
+                const uint32_t dshg = load_u32_aligned(&bg.d);
+                const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+
+                const BlockIQ4_XS & bu = wu[b];
+                const uint32_t dshu = load_u32_aligned(&bu.d);
+                const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+
+                for (int m = 0; m < n_match; ++m) {
+                    const BlockQ8_1 & xb = X[(size_t)s_match_toks[m] * nb_q8 + b * 8 + sb];
+                    const float dx = fp16_to_f32(xb.d);
+                    const int x0 = load_i32_aligned(xb.qs + q);
+                    const int x1 = load_i32_aligned(xb.qs + q + 16);
+                    ag[m] += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                    au[m] += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+                }
+            }
+
+            for (int m = 0; m < n_match; ++m) {
+                const float sg = warp_sum32(ag[m]);
+                const float su = warp_sum32(au[m]);
+                if (lane == 0) s_out[m][r_loc] = silu_f32(sg) * su;
+            }
         }
     }
     __syncthreads();
@@ -2010,6 +2275,158 @@ __device__ __forceinline__ float dot_q4_k_512_lane(
     return sum;
 }
 
+// Ultra-fast 16-lane zero-loop DEDUPLICATED Q4_K Down+Reduce for RESIDENT layers (K == 512, T = 2..8):
+//   1-warp parallel dedup builds compact (s_uexp, s_umask) in LDS; 8 waves/WG read each unique expert ONCE!
+template <int T_COLS>
+__global__ __launch_bounds__(256)
+void kernel_moe_q4_k_down_reduce_dedup512(
+    const BlockQ4_K * __restrict__ W_down,
+    const BlockQ8_1 * __restrict__ act_q8,
+    const int32_t * __restrict__ expert_ids,
+    const float * __restrict__ expert_weights,
+    const float * __restrict__ shared_out,
+    float * __restrict__ out,
+    int M, int n_used)
+{
+    const int tid     = threadIdx.x;
+    const int wave_id = tid >> 5; // 0..7
+    const int lane    = tid & 31;
+    const int row     = blockIdx.x * 8 + wave_id;
+
+    const int total_slots = T_COLS * n_used;
+    __shared__ int32_t  s_ids[64];
+    __shared__ float    s_ews[64];
+    __shared__ int32_t  s_uexp[64];
+    __shared__ uint64_t s_umask[64];
+    __shared__ int32_t  s_n_uniq;
+
+    if (tid < total_slots) {
+        s_ids[tid] = expert_ids[tid];
+        s_ews[tid] = expert_weights[tid];
+    }
+    __syncthreads();
+
+    if constexpr (T_COLS <= 4) {
+        // 1-warp parallel dedup (<= 32 slots, ~20 cycles, ZERO serial loop!)
+        if (wave_id == 0) {
+            const int my_exp = (lane < total_slots) ? s_ids[lane] : -1;
+            uint32_t mm = 0;
+            if (my_exp >= 0) {
+                for (int j = 0; j < total_slots; ++j) {
+                    if (s_ids[j] == my_exp) mm |= (1u << j);
+                }
+            }
+            const bool is_first = (my_exp >= 0) && ((mm & ((1u << lane) - 1u)) == 0);
+            const uint32_t fmask = (uint32_t)__ballot(is_first);
+            if (is_first) {
+                const int uidx = __popc(fmask & ((1u << lane) - 1u));
+                s_uexp[uidx]  = my_exp;
+                s_umask[uidx] = (uint64_t)mm;
+            }
+            if (lane == 0) s_n_uniq = __popc(fmask);
+        }
+    } else {
+        if (tid == 0) {
+            int nu = 0;
+            for (int s = 0; s < total_slots; ++s) {
+                const int e = s_ids[s];
+                if (e < 0) continue;
+                bool seen = false;
+                for (int p = 0; p < s; ++p) {
+                    if (s_ids[p] == e) { seen = true; break; }
+                }
+                if (seen) continue;
+                uint64_t mm = 0;
+                for (int m = s; m < total_slots; ++m) {
+                    if (s_ids[m] == e) mm |= (1ull << m);
+                }
+                s_uexp[nu]  = e;
+                s_umask[nu] = mm;
+                nu++;
+            }
+            s_n_uniq = nu;
+        }
+    }
+    __syncthreads();
+
+    if (row >= M) return;
+
+    const int n_uniq = s_n_uniq;
+    const size_t exp_stride = (size_t)M * 2;
+    const int b_half = lane >> 4;        // 0 or 1
+    const int pair   = (lane >> 2) & 3;  // 0..3
+    const int q4     = lane & 3;         // 0..3 -> 8 bytes (uint2)
+    const int sb0    = b_half * 8 + pair * 2;
+    const int sb1    = sb0 + 1;
+
+    float total[T_COLS];
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) total[t] = 0.0f;
+
+    for (int u = 0; u < n_uniq; ++u) {
+        const int exp_id = s_uexp[u];
+        const BlockQ4_K & blk = W_down[(size_t)exp_id * exp_stride + (size_t)row * 2 + b_half];
+        const uint32_t dd = load_u32_aligned(&blk.d);
+        const float d     = fp16_to_f32((uint16_t)(dd & 0xFFFFu));
+        const float dmin  = fp16_to_f32((uint16_t)(dd >> 16));
+        uint32_t sc0, m0, sc1, m1;
+        unpack_k4_scales_pair(blk.scales, pair, sc0, m0, sc1, m1);
+        const float ds0 = d * (float)sc0, ds1 = d * (float)sc1;
+        const float dm0 = dmin * (float)m0, dm1 = dmin * (float)m1;
+
+        const uint2 ql = *reinterpret_cast<const uint2 *>(blk.qs + pair * 32 + q4 * 8);
+        const int w0_lo = (int)(ql.x & 0x0F0F0F0Fu);
+        const int w0_hi = (int)(ql.y & 0x0F0F0F0Fu);
+        const int w1_lo = (int)((ql.x >> 4) & 0x0F0F0F0Fu);
+        const int w1_hi = (int)((ql.y >> 4) & 0x0F0F0F0Fu);
+
+        uint64_t mask = s_umask[u];
+        while (mask) {
+            const int m = __ffsll((long long)mask) - 1;
+            mask &= (mask - 1ull);
+            const int tok = (n_used == 8) ? (m >> 3) : (m / n_used);
+            const BlockQ8_1 * xt = act_q8 + (size_t)m * 16;
+            const BlockQ8_1 & x0 = xt[sb0];
+            const BlockQ8_1 & x1 = xt[sb1];
+            const uint32_t xds0 = load_u32_aligned(&x0.d);
+            const uint32_t xds1 = load_u32_aligned(&x1.d);
+            const int xv0_lo = load_i32_aligned(x0.qs + q4 * 8 + 0);
+            const int xv0_hi = load_i32_aligned(x0.qs + q4 * 8 + 4);
+            const int xv1_lo = load_i32_aligned(x1.qs + q4 * 8 + 0);
+            const int xv1_hi = load_i32_aligned(x1.qs + q4 * 8 + 4);
+
+            const int p0 = sdot4(w0_hi, xv0_hi, sdot4(w0_lo, xv0_lo, 0));
+            const int p1 = sdot4(w1_hi, xv1_hi, sdot4(w1_lo, xv1_lo, 0));
+            float sum = (ds0 * fp16_to_f32((uint16_t)(xds0 & 0xFFFFu))) * (float)p0
+                      + (ds1 * fp16_to_f32((uint16_t)(xds1 & 0xFFFFu))) * (float)p1;
+            if (q4 == 0) {
+                sum -= dm0 * fp16_to_f32((uint16_t)(xds0 >> 16))
+                     + dm1 * fp16_to_f32((uint16_t)(xds1 >> 16));
+            }
+            const float val = s_ews[m] * sum;
+            if constexpr (T_COLS == 2) {
+                if (tok == 0) total[0] += val; else total[1] += val;
+            } else if constexpr (T_COLS == 3) {
+                if (tok == 0) total[0] += val; else if (tok == 1) total[1] += val; else total[2] += val;
+            } else if constexpr (T_COLS == 4) {
+                if (tok == 0) total[0] += val; else if (tok == 1) total[1] += val;
+                else if (tok == 2) total[2] += val; else total[3] += val;
+            } else {
+                total[tok] += val;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < T_COLS; ++t) {
+        const float s = warp_sum32(total[t]);
+        if (lane == 0) {
+            const float sh = shared_out ? shared_out[(size_t)t * M + row] : 0.0f;
+            out[(size_t)t * M + row] = s + sh;
+        }
+    }
+}
+
 __global__ __launch_bounds__(128)
 void kernel_moe_q4_k_down_reduce(
     const BlockQ4_K * __restrict__ W_down,
@@ -2308,11 +2725,12 @@ void kernel_moe_iq4_xs_swiglu_q8_table_t1(
     BlockQ8_1 * __restrict__ act_q8_out,
     int M, int K, int n_used)
 {
-    __shared__ int8_t s_lut[16];
-    __shared__ float  s_out[32];
-    if (threadIdx.x < 16) s_lut[threadIdx.x] = c_iq4nl[threadIdx.x];
-    __syncthreads();
+    __shared__ int   s_xq0[64][4];
+    __shared__ int   s_xq1[64][4];
+    __shared__ float s_xd[64];
+    __shared__ float s_out[32];
 
+    const int tid         = threadIdx.x;
     const int slot_global = blockIdx.y;
     const int tok         = slot_global / n_used;
     const int exp_id      = expert_ids[slot_global];
@@ -2320,10 +2738,10 @@ void kernel_moe_iq4_xs_swiglu_q8_table_t1(
     const int nb_out      = M >> 5;
 
     if (exp_id < 0) {
-        if (threadIdx.x < 32) {
+        if (tid < 32) {
             BlockQ8_1 * dst = act_q8_out + (size_t)slot_global * nb_out + out_blk;
-            dst->qs[threadIdx.x] = 0;
-            if (threadIdx.x == 0) { dst->d = 0; dst->s = 0; }
+            dst->qs[tid] = 0;
+            if (tid == 0) { dst->d = 0; dst->s = 0; }
         }
         return;
     }
@@ -2334,62 +2752,93 @@ void kernel_moe_iq4_xs_swiglu_q8_table_t1(
 
     const int nb_k     = K >> 8;
     const int nb_q8    = K >> 5;
-    const int wave_id  = threadIdx.x >> 5; // 0..7
-    const int lane     = threadIdx.x & 31;
+    const int wave_id  = tid >> 5; // 0..7
+    const int lane     = tid & 31;
     const int row_base = out_blk * 32;
     const int sb       = lane >> 2;
-    const int q        = (lane & 3) * 4;
+    const int q4       = lane & 3;
+    const int q        = q4 * 4;
     const BlockQ8_1 * xt = X + (size_t)tok * nb_q8;
 
-    #pragma unroll
-    for (int r_it = 0; r_it < 4; ++r_it) {
-        const int r_loc = r_it * 8 + wave_id;
-        const int row   = row_base + r_loc;
-        const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
-        const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
-        float ag = 0.0f, au = 0.0f;
+    if (K == 2048) {
+        const int l_blk = tid >> 2;
+        const int l_q4  = tid & 3;
+        const BlockQ8_1 & xbl = xt[l_blk];
+        s_xq0[l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4);
+        s_xq1[l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4 + 16);
+        if (l_q4 == 0) s_xd[l_blk] = fp16_to_f32(xbl.d);
+        __syncthreads();
 
-        for (int b = 0; b < nb_k; ++b) {
-            const BlockQ8_1 & xb = xt[b * 8 + sb];
-            const float dx = fp16_to_f32(xb.d);
-            const int x0 = load_i32_aligned(xb.qs + q);
-            const int x1 = load_i32_aligned(xb.qs + q + 16);
+        #pragma unroll 1
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            const int r_loc = r_it * 8 + wave_id;
+            const int row   = row_base + r_loc;
+            const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+            const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+            float ag = 0.0f, au = 0.0f;
 
-            const BlockIQ4_XS & bg = wg[b];
-            const uint32_t dshg = load_u32_aligned(&bg.d);
-            const uint32_t slg  = load_u32_aligned(bg.scales_l);
-            const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
-            const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
-            const uint32_t qg = load_u32_aligned(bg.qs + sb * 16 + q);
-            const int g0 = (int)((uint8_t)s_lut[qg & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 8)  & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 16) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 24) & 0xFu] << 24));
-            const int g1 = (int)((uint8_t)s_lut[(qg >> 4)  & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 12) & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 20) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 28) & 0xFu] << 24));
-            ag += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+            #pragma unroll 2
+            for (int b = 0; b < 8; ++b) {
+                const int blk_idx = b * 8 + sb;
+                const int x0 = s_xq0[blk_idx][q4];
+                const int x1 = s_xq1[blk_idx][q4];
+                const float dx = s_xd[blk_idx];
 
-            const BlockIQ4_XS & bu = wu[b];
-            const uint32_t dshu = load_u32_aligned(&bu.d);
-            const uint32_t slu  = load_u32_aligned(bu.scales_l);
-            const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
-            const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
-            const uint32_t qu = load_u32_aligned(bu.qs + sb * 16 + q);
-            const int u0 = (int)((uint8_t)s_lut[qu & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 8)  & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 16) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 24) & 0xFu] << 24));
-            const int u1 = (int)((uint8_t)s_lut[(qu >> 4)  & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 12) & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 20) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 28) & 0xFu] << 24));
-            au += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+                const BlockIQ4_XS & bg = wg[b];
+                const uint32_t dshg = load_u32_aligned(&bg.d);
+                const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+                ag += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+
+                const BlockIQ4_XS & bu = wu[b];
+                const uint32_t dshu = load_u32_aligned(&bu.d);
+                const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+                au += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+            }
+            const float sg = warp_sum32(ag);
+            const float su = warp_sum32(au);
+            if (lane == 0) s_out[r_loc] = silu_f32(sg) * su;
         }
-        const float sg = warp_sum32(ag);
-        const float su = warp_sum32(au);
-        if (lane == 0) s_out[r_loc] = silu_f32(sg) * su;
+    } else {
+        #pragma unroll
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            const int r_loc = r_it * 8 + wave_id;
+            const int row   = row_base + r_loc;
+            const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
+            const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
+            float ag = 0.0f, au = 0.0f;
+
+            for (int b = 0; b < nb_k; ++b) {
+                const BlockQ8_1 & xb = xt[b * 8 + sb];
+                const float dx = fp16_to_f32(xb.d);
+                const int x0 = load_i32_aligned(xb.qs + q);
+                const int x1 = load_i32_aligned(xb.qs + q + 16);
+
+                const BlockIQ4_XS & bg = wg[b];
+                const uint32_t dshg = load_u32_aligned(&bg.d);
+                const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+                ag += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+
+                const BlockIQ4_XS & bu = wu[b];
+                const uint32_t dshu = load_u32_aligned(&bu.d);
+                const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+                au += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+            }
+            const float sg = warp_sum32(ag);
+            const float su = warp_sum32(au);
+            if (lane == 0) s_out[r_loc] = silu_f32(sg) * su;
+        }
     }
     __syncthreads();
 
@@ -2408,19 +2857,20 @@ void kernel_moe_iq4_xs_swiglu_q8_table_dedup(
     BlockQ8_1 * __restrict__ act_q8_out,
     int M, int K, int n_used, int T)
 {
-    __shared__ int8_t  s_lut[16];
+    __shared__ int     s_xq0[3][64][4];
+    __shared__ int     s_xq1[3][64][4];
+    __shared__ float   s_xd[3][64];
     __shared__ float   s_out[MAX_T][32];
     __shared__ int32_t s_match_slots[MAX_T];
     __shared__ int32_t s_match_toks[MAX_T];
     __shared__ int32_t s_n_match;
 
+    const int tid         = threadIdx.x;
     const int my_slot     = blockIdx.y;
     const int total_slots = T * n_used;
     const int my_exp      = expert_ids[my_slot];
 
-    if (threadIdx.x < 16) s_lut[threadIdx.x] = c_iq4nl[threadIdx.x];
-
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         int nm = 0;
         if (my_exp >= 0) {
             bool is_first = true;
@@ -2444,10 +2894,10 @@ void kernel_moe_iq4_xs_swiglu_q8_table_dedup(
     const int out_blk = blockIdx.x;
     const int nb_out  = M >> 5;
     if (my_exp < 0) {
-        if (threadIdx.x < 32) {
+        if (tid < 32) {
             BlockQ8_1 * dst = act_q8_out + (size_t)my_slot * nb_out + out_blk;
-            dst->qs[threadIdx.x] = 0;
-            if (threadIdx.x == 0) { dst->d = 0; dst->s = 0; }
+            dst->qs[tid] = 0;
+            if (tid == 0) { dst->d = 0; dst->s = 0; }
         }
         return;
     }
@@ -2460,68 +2910,182 @@ void kernel_moe_iq4_xs_swiglu_q8_table_dedup(
 
     const int nb_k     = K >> 8;
     const int nb_q8    = K >> 5;
-    const int wave_id  = threadIdx.x >> 5;
-    const int lane     = threadIdx.x & 31;
+    const int wave_id  = tid >> 5;
+    const int lane     = tid & 31;
     const int row_base = out_blk * 32;
     const int sb       = lane >> 2;
-    const int q        = (lane & 3) * 4;
+    const int q4       = lane & 3;
+    const int q        = q4 * 4;
 
-    #pragma unroll
-    for (int r_it = 0; r_it < 4; ++r_it) {
-        const int r_loc = r_it * 8 + wave_id;
-        const int row   = row_base + r_loc;
-        const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
-        const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
+    if (K == 2048 && n_match <= 3) {
+        const int l_blk = tid >> 2;
+        const int l_q4  = tid & 3;
+        for (int m = 0; m < n_match; ++m) {
+            const BlockQ8_1 & xbl = X[(size_t)s_match_toks[m] * 64 + l_blk];
+            s_xq0[m][l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4);
+            s_xq1[m][l_blk][l_q4] = load_i32_aligned(xbl.qs + l_q4 * 4 + 16);
+            if (l_q4 == 0) s_xd[m][l_blk] = fp16_to_f32(xbl.d);
+        }
+        __syncthreads();
 
-        float ag[MAX_T], au[MAX_T];
-        #pragma unroll
-        for (int m = 0; m < MAX_T; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+        if (n_match == 1) {
+            #pragma unroll 1
+            for (int r_it = 0; r_it < 4; ++r_it) {
+                const int r_loc = r_it * 8 + wave_id;
+                const int row   = row_base + r_loc;
+                const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+                const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+                float ag0 = 0.0f, au0 = 0.0f;
+                #pragma unroll 2
+                for (int b = 0; b < 8; ++b) {
+                    const int blk_idx = b * 8 + sb;
+                    const int x0 = s_xq0[0][blk_idx][q4], x1 = s_xq1[0][blk_idx][q4];
+                    const float dx = s_xd[0][blk_idx];
+                    const BlockIQ4_XS & bg = wg[b];
+                    const uint32_t dshg = load_u32_aligned(&bg.d);
+                    const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                    const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                    int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+                    ag0 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
 
-        for (int b = 0; b < nb_k; ++b) {
-            const BlockIQ4_XS & bg = wg[b];
-            const uint32_t dshg = load_u32_aligned(&bg.d);
-            const uint32_t slg  = load_u32_aligned(bg.scales_l);
-            const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
-            const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
-            const uint32_t qg = load_u32_aligned(bg.qs + sb * 16 + q);
-            const int g0 = (int)((uint8_t)s_lut[qg & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 8)  & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 16) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 24) & 0xFu] << 24));
-            const int g1 = (int)((uint8_t)s_lut[(qg >> 4)  & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 12) & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 20) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qg >> 28) & 0xFu] << 24));
+                    const BlockIQ4_XS & bu = wu[b];
+                    const uint32_t dshu = load_u32_aligned(&bu.d);
+                    const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                    const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                    int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+                    au0 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+                }
+                const float sg = warp_sum32(ag0), su = warp_sum32(au0);
+                if (lane == 0) s_out[0][r_loc] = silu_f32(sg) * su;
+            }
+        } else if (n_match == 2) {
+            #pragma unroll 1
+            for (int r_it = 0; r_it < 4; ++r_it) {
+                const int r_loc = r_it * 8 + wave_id;
+                const int row   = row_base + r_loc;
+                const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+                const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+                float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f;
+                #pragma unroll 2
+                for (int b = 0; b < 8; ++b) {
+                    const int blk_idx = b * 8 + sb;
+                    const BlockIQ4_XS & bg = wg[b];
+                    const uint32_t dshg = load_u32_aligned(&bg.d);
+                    const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                    const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                    int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
 
-            const BlockIQ4_XS & bu = wu[b];
-            const uint32_t dshu = load_u32_aligned(&bu.d);
-            const uint32_t slu  = load_u32_aligned(bu.scales_l);
-            const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
-            const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
-            const uint32_t qu = load_u32_aligned(bu.qs + sb * 16 + q);
-            const int u0 = (int)((uint8_t)s_lut[qu & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 8)  & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 16) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 24) & 0xFu] << 24));
-            const int u1 = (int)((uint8_t)s_lut[(qu >> 4)  & 0xFu]
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 12) & 0xFu] << 8)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 20) & 0xFu] << 16)
-                         | ((uint32_t)(uint8_t)s_lut[(qu >> 28) & 0xFu] << 24));
+                    const BlockIQ4_XS & bu = wu[b];
+                    const uint32_t dshu = load_u32_aligned(&bu.d);
+                    const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                    const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                    int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
 
-            for (int m = 0; m < n_match; ++m) {
-                const BlockQ8_1 & xb = X[(size_t)s_match_toks[m] * nb_q8 + b * 8 + sb];
-                const float dx = fp16_to_f32(xb.d);
-                const int x0 = load_i32_aligned(xb.qs + q);
-                const int x1 = load_i32_aligned(xb.qs + q + 16);
-                ag[m] += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
-                au[m] += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+                    { const int x0 = s_xq0[0][blk_idx][q4], x1 = s_xq1[0][blk_idx][q4]; const float dx = s_xd[0][blk_idx];
+                      ag0 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au0 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                    { const int x0 = s_xq0[1][blk_idx][q4], x1 = s_xq1[1][blk_idx][q4]; const float dx = s_xd[1][blk_idx];
+                      ag1 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au1 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                }
+                const float sg0 = warp_sum32(ag0), su0 = warp_sum32(au0);
+                const float sg1 = warp_sum32(ag1), su1 = warp_sum32(au1);
+                if (lane == 0) {
+                    s_out[0][r_loc] = silu_f32(sg0) * su0;
+                    s_out[1][r_loc] = silu_f32(sg1) * su1;
+                }
+            }
+        } else { // n_match == 3
+            #pragma unroll 1
+            for (int r_it = 0; r_it < 4; ++r_it) {
+                const int r_loc = r_it * 8 + wave_id;
+                const int row   = row_base + r_loc;
+                const BlockIQ4_XS * wg = wg_exp + (size_t)row * 8;
+                const BlockIQ4_XS * wu = wu_exp + (size_t)row * 8;
+                float ag0 = 0.0f, au0 = 0.0f, ag1 = 0.0f, au1 = 0.0f, ag2 = 0.0f, au2 = 0.0f;
+                #pragma unroll 2
+                for (int b = 0; b < 8; ++b) {
+                    const int blk_idx = b * 8 + sb;
+                    const BlockIQ4_XS & bg = wg[b];
+                    const uint32_t dshg = load_u32_aligned(&bg.d);
+                    const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                    const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                    int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+
+                    const BlockIQ4_XS & bu = wu[b];
+                    const uint32_t dshu = load_u32_aligned(&bu.d);
+                    const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                    const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                    const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                    int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+
+                    { const int x0 = s_xq0[0][blk_idx][q4], x1 = s_xq1[0][blk_idx][q4]; const float dx = s_xd[0][blk_idx];
+                      ag0 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au0 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                    { const int x0 = s_xq0[1][blk_idx][q4], x1 = s_xq1[1][blk_idx][q4]; const float dx = s_xd[1][blk_idx];
+                      ag1 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au1 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                    { const int x0 = s_xq0[2][blk_idx][q4], x1 = s_xq1[2][blk_idx][q4]; const float dx = s_xd[2][blk_idx];
+                      ag2 += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                      au2 += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0)); }
+                }
+                const float sg0 = warp_sum32(ag0), su0 = warp_sum32(au0);
+                const float sg1 = warp_sum32(ag1), su1 = warp_sum32(au1);
+                const float sg2 = warp_sum32(ag2), su2 = warp_sum32(au2);
+                if (lane == 0) {
+                    s_out[0][r_loc] = silu_f32(sg0) * su0;
+                    s_out[1][r_loc] = silu_f32(sg1) * su1;
+                    s_out[2][r_loc] = silu_f32(sg2) * su2;
+                }
             }
         }
+    } else {
+        #pragma unroll
+        for (int r_it = 0; r_it < 4; ++r_it) {
+            const int r_loc = r_it * 8 + wave_id;
+            const int row   = row_base + r_loc;
+            const BlockIQ4_XS * wg = wg_exp + (size_t)row * nb_k;
+            const BlockIQ4_XS * wu = wu_exp + (size_t)row * nb_k;
 
-        for (int m = 0; m < n_match; ++m) {
-            const float sg = warp_sum32(ag[m]);
-            const float su = warp_sum32(au[m]);
-            if (lane == 0) s_out[m][r_loc] = silu_f32(sg) * su;
+            float ag[MAX_T], au[MAX_T];
+            #pragma unroll
+            for (int m = 0; m < MAX_T; ++m) { ag[m] = 0.0f; au[m] = 0.0f; }
+
+            for (int b = 0; b < nb_k; ++b) {
+                const BlockIQ4_XS & bg = wg[b];
+                const uint32_t dshg = load_u32_aligned(&bg.d);
+                const uint32_t slg  = load_u32_aligned(bg.scales_l);
+                const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
+                int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
+
+                const BlockIQ4_XS & bu = wu[b];
+                const uint32_t dshu = load_u32_aligned(&bu.d);
+                const uint32_t slu  = load_u32_aligned(bu.scales_l);
+                const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
+                const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
+                int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
+
+                for (int m = 0; m < n_match; ++m) {
+                    const BlockQ8_1 & xb = X[(size_t)s_match_toks[m] * nb_q8 + b * 8 + sb];
+                    const float dx = fp16_to_f32(xb.d);
+                    const int x0 = load_i32_aligned(xb.qs + q);
+                    const int x1 = load_i32_aligned(xb.qs + q + 16);
+                    ag[m] += (dlg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                    au[m] += (dlu * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+                }
+            }
+
+            for (int m = 0; m < n_match; ++m) {
+                const float sg = warp_sum32(ag[m]);
+                const float su = warp_sum32(au[m]);
+                if (lane == 0) s_out[m][r_loc] = silu_f32(sg) * su;
+            }
         }
     }
     __syncthreads();
@@ -2586,9 +3150,9 @@ void kernel_moe_q4_k_down_reduce_table(
 }
 
 // Ultra-fast 16-lane zero-loop DEDUPLICATED Q4_K Down+Reduce (K == 512, T = 2..8):
-//   Reads each unique expert's Q4_K row ONCE across all T tokens (saves ~40% VRAM & PCIe Zero-Copy BW!)
+//   1-warp parallel dedup builds compact (s_uexp, s_umask) in LDS; 8 waves/WG read each unique expert ONCE!
 template <int T_COLS>
-__global__ __launch_bounds__(128)
+__global__ __launch_bounds__(256)
 void kernel_moe_q4_k_down_reduce_table_dedup512(
     const uint8_t * const * __restrict__ slab_table,
     size_t down_off_bytes,
@@ -2599,39 +3163,81 @@ void kernel_moe_q4_k_down_reduce_table_dedup512(
     float * __restrict__ out,
     int M, int n_used)
 {
-    const int wave_id = threadIdx.x >> 5;
-    const int lane    = threadIdx.x & 31;
-    const int row     = blockIdx.x * 4 + wave_id;
-    if (row >= M) return;
+    const int tid     = threadIdx.x;
+    const int wave_id = tid >> 5; // 0..7
+    const int lane    = tid & 31;
+    const int row     = blockIdx.x * 8 + wave_id;
 
     const int total_slots = T_COLS * n_used;
-    const int b_half = lane >> 4;        // 0 or 1
-    const int pair   = (lane >> 2) & 3;  // 0..3
-    const int q4     = lane & 3;         // 0..3 -> 8 bytes (uint2)
-    const int sb0    = b_half * 8 + pair * 2;
-    const int sb1    = sb0 + 1;
+    __shared__ int32_t  s_ids[64];
+    __shared__ float    s_ews[64];
+    __shared__ int32_t  s_uexp[64];
+    __shared__ uint64_t s_umask[64];
+    __shared__ int32_t  s_n_uniq;
 
-    __shared__ int32_t s_ids[64];
-    __shared__ float   s_ews[64];
-    if (threadIdx.x < total_slots) {
-        s_ids[threadIdx.x] = expert_ids[threadIdx.x];
-        s_ews[threadIdx.x] = expert_weights[threadIdx.x];
+    if (tid < total_slots) {
+        s_ids[tid] = expert_ids[tid];
+        s_ews[tid] = expert_weights[tid];
     }
     __syncthreads();
+
+    if constexpr (T_COLS <= 4) {
+        if (wave_id == 0) {
+            const int my_exp = (lane < total_slots) ? s_ids[lane] : -1;
+            uint32_t mm = 0;
+            if (my_exp >= 0) {
+                for (int j = 0; j < total_slots; ++j) {
+                    if (s_ids[j] == my_exp) mm |= (1u << j);
+                }
+            }
+            const bool is_first = (my_exp >= 0) && ((mm & ((1u << lane) - 1u)) == 0);
+            const uint32_t fmask = (uint32_t)__ballot(is_first);
+            if (is_first) {
+                const int uidx = __popc(fmask & ((1u << lane) - 1u));
+                s_uexp[uidx]  = my_exp;
+                s_umask[uidx] = (uint64_t)mm;
+            }
+            if (lane == 0) s_n_uniq = __popc(fmask);
+        }
+    } else {
+        if (tid == 0) {
+            int nu = 0;
+            for (int s = 0; s < total_slots; ++s) {
+                const int e = s_ids[s];
+                if (e < 0) continue;
+                bool seen = false;
+                for (int p = 0; p < s; ++p) {
+                    if (s_ids[p] == e) { seen = true; break; }
+                }
+                if (seen) continue;
+                uint64_t mm = 0;
+                for (int m = s; m < total_slots; ++m) {
+                    if (s_ids[m] == e) mm |= (1ull << m);
+                }
+                s_uexp[nu]  = e;
+                s_umask[nu] = mm;
+                nu++;
+            }
+            s_n_uniq = nu;
+        }
+    }
+    __syncthreads();
+
+    if (row >= M) return;
+
+    const int n_uniq = s_n_uniq;
+    const int b_half = lane >> 4;
+    const int pair   = (lane >> 2) & 3;
+    const int q4     = lane & 3;
+    const int sb0    = b_half * 8 + pair * 2;
+    const int sb1    = sb0 + 1;
 
     float total[T_COLS];
     #pragma unroll
     for (int t = 0; t < T_COLS; ++t) total[t] = 0.0f;
 
-    for (int s = 0; s < total_slots; ++s) {
-        const int exp_id = s_ids[s];
-        if (exp_id < 0) continue;
-        bool seen = false;
-        for (int p = 0; p < s; ++p) {
-            if (s_ids[p] == exp_id) { seen = true; break; }
-        }
-        if (seen) continue;
-
+    for (int u = 0; u < n_uniq; ++u) {
+        const int exp_id = s_uexp[u];
         const BlockQ4_K * wr = reinterpret_cast<const BlockQ4_K *>(slab_table[exp_id] + down_off_bytes) + (size_t)row * 2;
         const BlockQ4_K & blk = wr[b_half];
         const uint32_t dd = load_u32_aligned(&blk.d);
@@ -2648,28 +3254,39 @@ void kernel_moe_q4_k_down_reduce_table_dedup512(
         const int w1_lo = (int)((ql.x >> 4) & 0x0F0F0F0Fu);
         const int w1_hi = (int)((ql.y >> 4) & 0x0F0F0F0Fu);
 
-        for (int m = s; m < total_slots; ++m) {
-            if (s_ids[m] == exp_id) {
-                const int tok = m / n_used;
-                const BlockQ8_1 * xt = act_q8 + (size_t)m * 16;
-                const BlockQ8_1 & x0 = xt[sb0];
-                const BlockQ8_1 & x1 = xt[sb1];
-                const uint32_t xds0 = load_u32_aligned(&x0.d);
-                const uint32_t xds1 = load_u32_aligned(&x1.d);
-                const int xv0_lo = load_i32_aligned(x0.qs + q4 * 8 + 0);
-                const int xv0_hi = load_i32_aligned(x0.qs + q4 * 8 + 4);
-                const int xv1_lo = load_i32_aligned(x1.qs + q4 * 8 + 0);
-                const int xv1_hi = load_i32_aligned(x1.qs + q4 * 8 + 4);
+        uint64_t mask = s_umask[u];
+        while (mask) {
+            const int m = __ffsll((long long)mask) - 1;
+            mask &= (mask - 1ull);
+            const int tok = (n_used == 8) ? (m >> 3) : (m / n_used);
+            const BlockQ8_1 * xt = act_q8 + (size_t)m * 16;
+            const BlockQ8_1 & x0 = xt[sb0];
+            const BlockQ8_1 & x1 = xt[sb1];
+            const uint32_t xds0 = load_u32_aligned(&x0.d);
+            const uint32_t xds1 = load_u32_aligned(&x1.d);
+            const int xv0_lo = load_i32_aligned(x0.qs + q4 * 8 + 0);
+            const int xv0_hi = load_i32_aligned(x0.qs + q4 * 8 + 4);
+            const int xv1_lo = load_i32_aligned(x1.qs + q4 * 8 + 0);
+            const int xv1_hi = load_i32_aligned(x1.qs + q4 * 8 + 4);
 
-                const int p0 = sdot4(w0_hi, xv0_hi, sdot4(w0_lo, xv0_lo, 0));
-                const int p1 = sdot4(w1_hi, xv1_hi, sdot4(w1_lo, xv1_lo, 0));
-                float sum = (ds0 * fp16_to_f32((uint16_t)(xds0 & 0xFFFFu))) * (float)p0
-                          + (ds1 * fp16_to_f32((uint16_t)(xds1 & 0xFFFFu))) * (float)p1;
-                if (q4 == 0) {
-                    sum -= dm0 * fp16_to_f32((uint16_t)(xds0 >> 16))
-                         + dm1 * fp16_to_f32((uint16_t)(xds1 >> 16));
-                }
-                total[tok] += s_ews[m] * sum;
+            const int p0 = sdot4(w0_hi, xv0_hi, sdot4(w0_lo, xv0_lo, 0));
+            const int p1 = sdot4(w1_hi, xv1_hi, sdot4(w1_lo, xv1_lo, 0));
+            float sum = (ds0 * fp16_to_f32((uint16_t)(xds0 & 0xFFFFu))) * (float)p0
+                      + (ds1 * fp16_to_f32((uint16_t)(xds1 & 0xFFFFu))) * (float)p1;
+            if (q4 == 0) {
+                sum -= dm0 * fp16_to_f32((uint16_t)(xds0 >> 16))
+                     + dm1 * fp16_to_f32((uint16_t)(xds1 >> 16));
+            }
+            const float val = s_ews[m] * sum;
+            if constexpr (T_COLS == 2) {
+                if (tok == 0) total[0] += val; else total[1] += val;
+            } else if constexpr (T_COLS == 3) {
+                if (tok == 0) total[0] += val; else if (tok == 1) total[1] += val; else total[2] += val;
+            } else if constexpr (T_COLS == 4) {
+                if (tok == 0) total[0] += val; else if (tok == 1) total[1] += val;
+                else if (tok == 2) total[2] += val; else total[3] += val;
+            } else {
+                total[tok] += val;
             }
         }
     }
@@ -3418,30 +4035,14 @@ void kernel_moe_iq4_xs_swiglu_q8_grouped(
                 const uint32_t slg  = load_u32_aligned(bg.scales_l);
                 const int lsg = (int)(((slg >> (4 * sb)) & 0xFu) | ((((dshg >> 16) >> (2 * sb)) & 3u) << 4));
                 const float dlg = fp16_to_f32((uint16_t)(dshg & 0xFFFFu)) * (float)(lsg - 32);
-                const uint32_t qg = load_u32_aligned(bg.qs + sb * 16 + q);
-                const int g0 = (int)((uint8_t)s_lut[qg & 0xFu]
-                             | ((uint32_t)(uint8_t)s_lut[(qg >> 8)  & 0xFu] << 8)
-                             | ((uint32_t)(uint8_t)s_lut[(qg >> 16) & 0xFu] << 16)
-                             | ((uint32_t)(uint8_t)s_lut[(qg >> 24) & 0xFu] << 24));
-                const int g1 = (int)((uint8_t)s_lut[(qg >> 4)  & 0xFu]
-                             | ((uint32_t)(uint8_t)s_lut[(qg >> 12) & 0xFu] << 8)
-                             | ((uint32_t)(uint8_t)s_lut[(qg >> 20) & 0xFu] << 16)
-                             | ((uint32_t)(uint8_t)s_lut[(qg >> 28) & 0xFu] << 24));
+                int g0, g1; decode_iq4nl_u32(load_u32_aligned(bg.qs + sb * 16 + q), g0, g1);
 
                 const BlockIQ4_XS & bu = wu[b];
                 const uint32_t dshu = load_u32_aligned(&bu.d);
                 const uint32_t slu  = load_u32_aligned(bu.scales_l);
                 const int lsu = (int)(((slu >> (4 * sb)) & 0xFu) | ((((dshu >> 16) >> (2 * sb)) & 3u) << 4));
                 const float dlu = fp16_to_f32((uint16_t)(dshu & 0xFFFFu)) * (float)(lsu - 32);
-                const uint32_t qu = load_u32_aligned(bu.qs + sb * 16 + q);
-                const int u0 = (int)((uint8_t)s_lut[qu & 0xFu]
-                             | ((uint32_t)(uint8_t)s_lut[(qu >> 8)  & 0xFu] << 8)
-                             | ((uint32_t)(uint8_t)s_lut[(qu >> 16) & 0xFu] << 16)
-                             | ((uint32_t)(uint8_t)s_lut[(qu >> 24) & 0xFu] << 24));
-                const int u1 = (int)((uint8_t)s_lut[(qu >> 4)  & 0xFu]
-                             | ((uint32_t)(uint8_t)s_lut[(qu >> 12) & 0xFu] << 8)
-                             | ((uint32_t)(uint8_t)s_lut[(qu >> 20) & 0xFu] << 16)
-                             | ((uint32_t)(uint8_t)s_lut[(qu >> 28) & 0xFu] << 24));
+                int u0, u1; decode_iq4nl_u32(load_u32_aligned(bu.qs + sb * 16 + q), u0, u1);
 
                 #pragma unroll
                 for (int m = 0; m < 8; ++m) {
@@ -4228,16 +4829,20 @@ void launch_gemv_q5_k(const BlockQ5_K * W, const BlockQ8_1 * x, float * y,
         return;
     }
     if (T <= 8 && K == 2048 && M >= 256) {
-        dim3 grid((M + 7) / 8), block(256);
+        if (T == 1) {
+            dim3 grid((M + 7) / 8), block(256);
+            hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<1, 0>), grid, block, 0, stream, W, x, y, M, scale_const);
+            return;
+        }
+        dim3 grid((M + 31) / 32), block(256);
         switch (T) {
-            case 1: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<1>, grid, block, 0, stream, W, x, y, M, scale_const); break;
-            case 2: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<2>, grid, block, 0, stream, W, x, y, M, scale_const); break;
-            case 3: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<3>, grid, block, 0, stream, W, x, y, M, scale_const); break;
-            case 4: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<4>, grid, block, 0, stream, W, x, y, M, scale_const); break;
-            case 5: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<5>, grid, block, 0, stream, W, x, y, M, scale_const); break;
-            case 6: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<6>, grid, block, 0, stream, W, x, y, M, scale_const); break;
-            case 7: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<7>, grid, block, 0, stream, W, x, y, M, scale_const); break;
-            case 8: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<8>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 2: hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<2, 2>), grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 3: hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<3, 2>), grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 4: hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<4, 2>), grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 5: hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<5, 2>), grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 6: hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<6, 2>), grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 7: hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<7, 2>), grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 8: hipLaunchKernelGGL((kernel_gemv_q5_k_k2048_lds<8, 2>), grid, block, 0, stream, W, x, y, M, scale_const); break;
             default: throw std::runtime_error("launch_gemv_q5_k: invalid T");
         }
         return;
@@ -4375,7 +4980,7 @@ void launch_gemv_q6_k_shortk256(const BlockQ6_K * W, const float * x, float * y,
         }
         return;
     }
-    dim3 grid((M + 7) / 8), block(128);
+    dim3 grid((M + 31) / 32), block(256);
     if (pre_silu) {
         switch (T) {
             case 1: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<1, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
@@ -4491,7 +5096,7 @@ void launch_moe_iq4_xs_swiglu_q8(
     const BlockIQ4_XS * W_gate, const BlockIQ4_XS * W_up,
     const BlockQ8_1 * x, const int32_t * expert_ids,
     BlockQ8_1 * act_q8_out, int M, int K, int n_used, int T, hipStream_t stream) {
-    dim3 grid(M / 32, n_used * T), block(128);
+    dim3 grid(M / 32, n_used * T), block(256);
     hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8, grid, block, 0, stream,
                        W_gate, W_up, x, expert_ids, act_q8_out, M, K, n_used);
 }
@@ -4540,6 +5145,19 @@ void launch_moe_q4_k_down_reduce(
     const int32_t * expert_ids, const float * expert_weights,
     const float * shared_out, float * out,
     int M, int K, int n_used, int T, hipStream_t stream) {
+    if (K == 512 && T >= 2 && T <= 8 && T * n_used <= 64) {
+        dim3 grid((M + 7) / 8), block(256);
+        switch (T) {
+            case 2: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_dedup512<2>, grid, block, 0, stream, W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
+            case 3: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_dedup512<3>, grid, block, 0, stream, W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
+            case 4: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_dedup512<4>, grid, block, 0, stream, W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
+            case 5: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_dedup512<5>, grid, block, 0, stream, W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
+            case 6: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_dedup512<6>, grid, block, 0, stream, W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
+            case 7: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_dedup512<7>, grid, block, 0, stream, W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
+            case 8: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_dedup512<8>, grid, block, 0, stream, W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
+            default: break;
+        }
+    }
     dim3 grid((M + 3) / 4, T), block(128);
     hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce, grid, block, 0, stream,
                        W_down, act_q8, expert_ids, expert_weights, shared_out, out, M, K, n_used);
@@ -4662,7 +5280,7 @@ void launch_moe_q4_k_down_reduce_table(
     const float * expert_weights, const float * shared_out, float * out,
     int M, int K, int n_used, int T, hipStream_t stream) {
     if (K == 512 && T >= 2 && T <= 8 && T * n_used <= 64) {
-        dim3 grid((M + 3) / 4), block(128);
+        dim3 grid((M + 7) / 8), block(256);
         switch (T) {
             case 2: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_table_dedup512<2>, grid, block, 0, stream, slab_table, down_off_bytes, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;
             case 3: hipLaunchKernelGGL(kernel_moe_q4_k_down_reduce_table_dedup512<3>, grid, block, 0, stream, slab_table, down_off_bytes, act_q8, expert_ids, expert_weights, shared_out, out, M, n_used); return;

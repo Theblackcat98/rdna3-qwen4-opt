@@ -143,18 +143,26 @@ __device__ __forceinline__ void wave32_store_q4_0(float val, BlockQ4_0 * dst, in
 // 1. GDN Causal Depthwise Conv1D (k=4) + SiLU + L2-Norm(Q, K)
 // ============================================================================
 
-__global__ __launch_bounds__(256)
-void kernel_gdn_conv1d_silu(
+// Fused GDN Causal Depthwise Conv1D (k=4) + SiLU + In-Register L2-Norm(Q, K)
+// Grid: (64 heads = 8192/128), Block: 128 (4 waves -> 1 thread/dim).
+// Eliminates 30 separate kernel_gdn_l2_norm_qk launches & 30x [T,4096] global Q/K reloads!
+__global__ __launch_bounds__(128)
+void kernel_gdn_conv1d_silu_l2(
     const float * __restrict__ qkvz,       // [T, 12288] (first 8192 = QKV)
     float * __restrict__ conv_state,       // [n_slots, 3, 8192] (or [3, 8192] when d_state_slots == nullptr)
     const float * __restrict__ conv_w,     // [8192, 4] (ggml ne0=4, ne1=8192)
     float * __restrict__ qkv_out,          // [T, 8192]
     float * __restrict__ conv_snaps,       // optional legacy [3, 3, 8192]
     const int32_t * __restrict__ d_state_slots, // optional [1 + T]: {in_slot, out_slot_0..out_slot_{T-1}}
-    int T)
+    int T, float eps)
 {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= 8192) return;
+    __shared__ float s_w[4];
+    const int head = blockIdx.x;   // 0..15 = Q, 16..31 = K, 32..63 = V
+    const int tid  = threadIdx.x;  // 0..127
+    const int wave = tid >> 5;     // 0..3
+    const int lane = tid & 31;
+    const int c    = head * 128 + tid;
+    const bool do_l2 = (head < 32);
 
     const int in_slot = d_state_slots ? d_state_slots[0] : 0;
     const float * st_in = conv_state + (size_t)in_slot * 3 * 8192;
@@ -167,7 +175,22 @@ void kernel_gdn_conv1d_silu(
     for (int t = 0; t < T; ++t) {
         const float x = qkvz[(size_t)t * 12288 + c];
         const float y = w.x * s0 + w.y * s1 + w.z * s2 + w.w * x;
-        qkv_out[(size_t)t * 8192 + c] = silu_f32(y);
+        float v = silu_f32(y);
+        if (do_l2) {
+            const float ss = warp_sum32(v * v);
+            if (lane == 0) s_w[wave] = ss;
+            __syncthreads();
+            if (wave == 0) {
+                float tot = (lane < 4) ? s_w[lane] : 0.0f;
+                tot = warp_sum32(tot);
+                if (lane == 0) s_w[0] = rsqrtf(tot + eps);
+            }
+            __syncthreads();
+            const float inv_n = s_w[0];
+            if (t + 1 < T) __syncthreads(); // protect s_w before next iteration writes s_w[wave]
+            v *= inv_n;
+        }
+        qkv_out[(size_t)t * 8192 + c] = v;
         s0 = s1;
         s1 = s2;
         s2 = x;
@@ -190,31 +213,6 @@ void kernel_gdn_conv1d_silu(
         conv_state[1 * 8192 + c] = s1;
         conv_state[2 * 8192 + c] = s2;
     }
-}
-
-// L2-norm on Q (16 heads x 128) and K (16 heads x 128) in-place inside qkv_out [T, 8192]
-// Grid: (32 heads, T), Block: 128 threads (4 waves) -> 1 thread per dim!
-__global__ __launch_bounds__(128)
-void kernel_gdn_l2_norm_qk(float * __restrict__ qkv_out, float eps) {
-    __shared__ float s_w[4];
-    const int tok  = blockIdx.y;
-    const int head = blockIdx.x; // 0..15 = Q, 16..31 = K
-    const int tid  = threadIdx.x;
-    const int wave = tid >> 5;
-    const int lane = tid & 31;
-
-    float * p = qkv_out + (size_t)tok * 8192 + head * 128;
-    const float v = p[tid];
-    float ss = warp_sum32(v * v);
-    if (lane == 0) s_w[wave] = ss;
-    __syncthreads();
-    if (wave == 0) {
-        float tot = (lane < 4) ? s_w[lane] : 0.0f;
-        tot = warp_sum32(tot);
-        if (lane == 0) s_w[0] = rsqrtf(tot + eps);
-    }
-    __syncthreads();
-    p[tid] = v * s_w[0];
 }
 
 // High-Occupancy 128-WG GDN DeltaNet Step (4 WGs/head x 32 heads = 128 WGs across 42 WGPs!)
@@ -1788,10 +1786,8 @@ void launch_gdn_conv1d_silu_l2(
     float * qkv_out, int T, float eps, hipStream_t stream, float * conv_snaps,
     const int32_t * d_state_slots)
 {
-    hipLaunchKernelGGL(kernel_gdn_conv1d_silu, dim3(8192 / 256), dim3(256), 0, stream,
-                       qkvz, conv_state, conv_w, qkv_out, conv_snaps, d_state_slots, T);
-    hipLaunchKernelGGL(kernel_gdn_l2_norm_qk, dim3(32, T), dim3(128), 0, stream,
-                       qkv_out, eps);
+    hipLaunchKernelGGL(kernel_gdn_conv1d_silu_l2, dim3(64), dim3(128), 0, stream,
+                       qkvz, conv_state, conv_w, qkv_out, conv_snaps, d_state_slots, T, eps);
 }
 
 void launch_gdn_delta_step_norm_gate(

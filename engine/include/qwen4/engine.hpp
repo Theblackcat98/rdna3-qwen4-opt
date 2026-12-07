@@ -213,7 +213,9 @@ private:
         GgmlType     shexp_gate_type   = GgmlType::Q8_0;
         GgmlType     shexp_down_type   = GgmlType::Q8_0;
 
-        // MoE Experts: EITHER GPU resident OR contiguous Non-Coherent Zero-Copy host slabs [256][gate|up|down]
+        // MoE Experts: contiguous per-expert slabs [256][gate|up|down] in VRAM (resident trunk)
+        // OR Non-Coherent Zero-Copy host slabs (cached trunk), OR separate Q4_0 tensors (blk.40 drafter)
+        DeviceBuffer ffn_exps_slab_gpu;
         DeviceBuffer ffn_gate_exps_gpu;
         DeviceBuffer ffn_up_exps_gpu;
         DeviceBuffer ffn_down_exps_gpu;

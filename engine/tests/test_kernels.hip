@@ -454,6 +454,67 @@ int main() {
                 M, K, 256, n_used, T, stream);
         });
         check("MoE Prefill Grouped (T=4 ref)", ref, got_grp, 0.9980, us_grp, unique_gb);
+
+        // VRAM-table MoE check (table_dedup + table_dedup512 @ T=4 AND table_t1 @ T=1!)
+        {
+            const size_t g_exp_b = tg.nbytes / 256;
+            const size_t u_exp_b = tu.nbytes / 256;
+            const size_t d_exp_b = td.nbytes / 256;
+            const size_t slab_b  = g_exp_b + u_exp_b + d_exp_b;
+            std::vector<uint8_t> h_slabs(256 * slab_b);
+            const auto * g_src = static_cast<const uint8_t *>(gguf.tensor_data(tg));
+            const auto * u_src = static_cast<const uint8_t *>(gguf.tensor_data(tu));
+            const auto * d_src = static_cast<const uint8_t *>(gguf.tensor_data(td));
+            for (int e = 0; e < 256; ++e) {
+                uint8_t * dst = h_slabs.data() + (size_t)e * slab_b;
+                std::memcpy(dst,                     g_src + (size_t)e * g_exp_b, g_exp_b);
+                std::memcpy(dst + g_exp_b,           u_src + (size_t)e * u_exp_b, u_exp_b);
+                std::memcpy(dst + g_exp_b + u_exp_b, d_src + (size_t)e * d_exp_b, d_exp_b);
+            }
+            qwen4::DeviceBuffer d_slabs(h_slabs.size());
+            HIP_CHECK(hipMemcpy(d_slabs.ptr, h_slabs.data(), d_slabs.bytes, hipMemcpyHostToDevice));
+            std::vector<const uint8_t *> h_tab(256);
+            for (int e = 0; e < 256; ++e) h_tab[e] = d_slabs.as<uint8_t>() + (size_t)e * slab_b;
+            qwen4::DeviceBuffer d_tab(256 * sizeof(const uint8_t *));
+            HIP_CHECK(hipMemcpy(d_tab.ptr, h_tab.data(), d_tab.bytes, hipMemcpyHostToDevice));
+
+            qwen4::launch_moe_iq4_xs_swiglu_q8_table(
+                d_tab.as<const uint8_t *>(), g_exp_b, d_xq8.as<qwen4::BlockQ8_1>(),
+                d_ids.as<int32_t>(), d_act.as<qwen4::BlockQ8_1>(), M, K, n_used, T, stream);
+            qwen4::launch_moe_q4_k_down_reduce_table(
+                d_tab.as<const uint8_t *>(), g_exp_b + u_exp_b, d_act.as<qwen4::BlockQ8_1>(),
+                d_ids.as<int32_t>(), d_ews.as<float>(), d_sh.as<float>(), d_out.as<float>(), K, M, n_used, T, stream);
+            std::vector<float> got_tab((size_t)T * K);
+            HIP_CHECK(hipMemcpy(got_tab.data(), d_out.ptr, d_out.bytes, hipMemcpyDeviceToHost));
+            double us_tab = bench_us(stream, [&]() {
+                qwen4::launch_moe_iq4_xs_swiglu_q8_table(
+                    d_tab.as<const uint8_t *>(), g_exp_b, d_xq8.as<qwen4::BlockQ8_1>(),
+                    d_ids.as<int32_t>(), d_act.as<qwen4::BlockQ8_1>(), M, K, n_used, T, stream);
+                qwen4::launch_moe_q4_k_down_reduce_table(
+                    d_tab.as<const uint8_t *>(), g_exp_b + u_exp_b, d_act.as<qwen4::BlockQ8_1>(),
+                    d_ids.as<int32_t>(), d_ews.as<float>(), d_sh.as<float>(), d_out.as<float>(), K, M, n_used, T, stream);
+            });
+            check("MoE Full FFN (TABLE DEDUP T=4)", ref, got_tab, 0.9980, us_tab, unique_gb);
+
+            // Also verify table_t1 @ T=1 vs token 0 of ref!
+            qwen4::launch_moe_iq4_xs_swiglu_q8_table(
+                d_tab.as<const uint8_t *>(), g_exp_b, d_xq8.as<qwen4::BlockQ8_1>(),
+                d_ids.as<int32_t>(), d_act.as<qwen4::BlockQ8_1>(), M, K, n_used, 1, stream);
+            qwen4::launch_moe_q4_k_down_reduce_table(
+                d_tab.as<const uint8_t *>(), g_exp_b + u_exp_b, d_act.as<qwen4::BlockQ8_1>(),
+                d_ids.as<int32_t>(), d_ews.as<float>(), d_sh.as<float>(), d_out.as<float>(), K, M, n_used, 1, stream);
+            std::vector<float> got_tab1(K), ref_t1(ref.begin(), ref.begin() + K);
+            HIP_CHECK(hipMemcpy(got_tab1.data(), d_out.ptr, (size_t)K * sizeof(float), hipMemcpyDeviceToHost));
+            double us_tab1 = bench_us(stream, [&]() {
+                qwen4::launch_moe_iq4_xs_swiglu_q8_table(
+                    d_tab.as<const uint8_t *>(), g_exp_b, d_xq8.as<qwen4::BlockQ8_1>(),
+                    d_ids.as<int32_t>(), d_act.as<qwen4::BlockQ8_1>(), M, K, n_used, 1, stream);
+                qwen4::launch_moe_q4_k_down_reduce_table(
+                    d_tab.as<const uint8_t *>(), g_exp_b + u_exp_b, d_act.as<qwen4::BlockQ8_1>(),
+                    d_ids.as<int32_t>(), d_ews.as<float>(), d_sh.as<float>(), d_out.as<float>(), K, M, n_used, 1, stream);
+            });
+            check("MoE Full FFN (TABLE T=1)", ref_t1, got_tab1, 0.9980, us_tab1, t1_gb);
+        }
     }
 
     // 6. Fused RMSNorm + Q8_1 & Fused MoE Router Top-8
