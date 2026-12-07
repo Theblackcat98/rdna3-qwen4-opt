@@ -516,6 +516,7 @@ int main(int argc, char ** argv) {
             std::string kv = need("--kv");
             opts.kv_type = (kv == "q8_0") ? qwen4::KvQuantType::Q8_0 : qwen4::KvQuantType::Q4_0;
         } else if (a == "--mtp") n_draft = std::atoi(need("--mtp"));
+        else if (a == "--dflash2") opts.dflash2_path = need("--dflash2");
         else if (a == "--draft-vocab") opts.draft_vocab_size = std::atoi(need("--draft-vocab"));
         else if (a == "--ic-head") opts.use_ic_draft_head = (std::atoi(need("--ic-head")) != 0);
         else if (a == "--vram-margin") opts.vram_margin_mib = (size_t)std::atoi(need("--vram-margin"));
@@ -543,8 +544,9 @@ int main(int argc, char ** argv) {
                 "  --port <port>              Bind port (default: 8080)\n"
                 "  -c, --ctx <N>              Context length (default: 65536; supports up to 262144)\n"
                 "  --kv <q4_0|q8_0>           KV cache quantization (default: q4_0)\n"
-                "  --mtp <0..3>               NextN MTP draft tokens (default: 2; 0 disables MTP)\n"
-                "  --draft-vocab <N>          Smart exact-Q6_K draft head vocab (default: 65536)\n"
+                "  --mtp <0..7>               Speculative draft tokens (0 disables; 1..3 MTP, 1..7 DFlash2)\n"
+                "  --dflash2 <path>           Optional DFlash2 block-diffusion drafter GGUF\n"
+                "  --draft-vocab <N>          Smart exact-quant draft head vocab (default: 65536)\n"
                 "  --vram-margin <MiB>        VRAM safety margin for desktop GPU (default: 1792)\n"
                 "  --temp / --top-p / --top-k / --min-p / --presence-penalty / --repeat-penalty\n"
                 "  --reasoning <on|off>       Default thinking mode (default: on)\n"
@@ -554,6 +556,7 @@ int main(int argc, char ** argv) {
     }
 
     if (n_draft <= 0) opts.enable_mtp = false;
+    else opts.max_draft_tokens = n_draft;
 
     std::printf("[qwen4_hip_server] Loading GGUF tokenizer from %s ...\n", model_path.c_str());
     qwen4::Qwen4Tokenizer tokenizer;
@@ -600,6 +603,7 @@ int main(int argc, char ** argv) {
             {"backend", "qwen4_hip_rdna3"},
             {"max_ctx", opts.max_ctx},
             {"kv_type", opts.kv_type == qwen4::KvQuantType::Q4_0 ? "q4_0" : "q8_0"},
+            {"drafter", engine.has_dflash2() ? "dflash2" : (n_draft > 0 ? "mtp" : "none")},
             {"mtp_draft", n_draft},
             {"vram_used_mib", vs.sysfs_used_mib},
             {"vram_free_mib", vs.sysfs_free_mib},

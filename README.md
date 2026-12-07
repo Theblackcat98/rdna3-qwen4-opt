@@ -2,7 +2,7 @@
 
 RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-35B-A3B`** (`qwen4exp`, `UD-IQ4_XS`):
 1. **Phases 0–3 (`patches/0001`–`0006`)**: Mesa RADV Vulkan kernel fusions, multi-token MTP verify fusions, and `llama_moe_cache` / `fit.cpp` patches for `llama.cpp`.
-2. **Phase 4 (`engine/`)**: Standalone **bespoke C++20/HIP (`gfx1100`) inference engine** reading local multi-shard `UD-IQ4_XS` GGUF files directly — Wave32 `sudot4` quantized kernels (LDS-cached `Q8_0`/`Q5_K`/`Q6_K`, fused-argmax LM head), hardware RDNA3 FP16 WMMA batched prefill, full `hipGraph` capture (resident + cached layers + `blk.40` MTP), smart `64K` exact-`Q6_K` draft head (all 276 special + top 65K code/English tokens), contiguous 1-DMA slab GPU MoE LRU cache with zero-syscall coherent atomic router poll (`92–97%` hit), zero-replay O(1) MTP rollback, and `int4` INT8 `sdot4` 256K Lightning Indexer (`58 µs`) + GQA-8:1 32-way Split-K Sparse Flash Attention (`70 µs`).
+2. **Phase 4 (`engine/`)**: Standalone **bespoke C++20/HIP (`gfx1100`) inference engine** reading **any** local `Qwen4-35B-A3B` multi-shard GGUF quant (`IQ3_XXS`, `IQ3_S`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `Q4_K`, `Q4_0`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`, including mixed per-layer Unsloth UD quants!) directly — Wave32 `sdot4` quantized kernels (LDS-cached `Q8_0`/`Q5_K`/`Q6_K` up to `T=8`, batched `Q8_0` SwiGLU, fused-argmax LM head), hardware RDNA3 FP16 WMMA batched prefill, full `hipGraph` capture (`T=1..8`), **DFlash2 block-diffusion speculative drafter** (`--dflash2`, 5-layer causal SWA-2048 + `GroupedDynamicCausalConv` + CPU-mmapped selector lattice = `0 MiB` VRAM, `mean = 3.5–4.1` tokens/verify!), smart `64K` exact-quant draft head, dynamic per-layer MoE VRAM budgeting (auto-fits `40/40` resident on 3-bit quants!) + contiguous 1-DMA slab GPU MoE LRU cache (`92–97%` hit), zero-replay O(1) rollback (`T=2..8`), and `int4` INT8 `sdot4` 256K Lightning Indexer (`58 µs`) + GQA-8:1 32-way Split-K Sparse Flash Attention (`70 µs`).
 
 ## Results Summary (`Qwen4-35B-A3B UD-IQ4_XS` on RX 7900 XT 20 GiB Display GPU)
 
@@ -14,14 +14,15 @@ RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-
 | Phase 3 Patched `llama.cpp` Vulkan `64K q4_0` Non-MTP | `99.42` / `97.01` | `100.19` / `92.34` | 18,922 MiB | `+66.6% / +79.7%` |
 | Phase 3 Patched `llama.cpp` Vulkan `64K q4_0` MTP2 | `142.48` / `136.08` | `108.88` / `95.90` | 19,120 MiB | `+138.7% / +95.3%` |
 | Phase 3 Patched `llama.cpp` Vulkan `256K q8_0` MTP3 (`ctx=0`) | `113.99` / `113.26` | `92.02` / `92.03` | 19,127 MiB | `+91.0% / +65.0%` |
-| **Phase 4 Bespoke HIP Engine `64K Q4_0` MTP2 (`1792 MiB` free)** | **`159.19`** / — | **`146.61`** / — | **18,687 MiB** | **`+166.7% / +162.9%` (`2.67×`)** |
-| **Phase 4 Bespoke HIP Engine `256K Q4_0` MTP2 (`synth_ctx=0`)** | **`154.34`** / — | **`134.19`** / — | **18,676 MiB** | **`+158.6%` (`+35.4% / +45.8%` vs Vulkan 256K)** |
-| **Phase 4 Bespoke HIP Engine `256K Q4_0` MTP2 (`250K` POPULATED!)** | **`144.48`** / — | **`109.98`** / — | **18,692 MiB** | **True 250K KV populated (`133.63 t/s` ChatML, `T=1`: `92.7 t/s`)** |
-| **Phase 4 Bespoke HIP Engine `256K Q8_0` MTP2 (`0` / `250K` KV)** | **`127.45`** / **`106.17`** | **`102.17`** / **`99.26`** | **18,707 MiB** | **`+11.8%` vs Vulkan 256K `q8_0`** |
+| Phase 4 Bespoke HIP Engine `64K Q4_0` MTP2 (`1792 MiB` free) | `159.19` / — | `146.61` / — | 18,687 MiB | `+166.7% / +162.9%` (`2.67×`) |
+| **Phase 4 Bespoke HIP Engine `64K Q4_0` + DFlash2 (`DF2-4 / DF2-5`)** | **`169.13 / 180.04`** | `94.61` (`DF2-3`) | **18,696 MiB** | **`+201.6%` (`3.02×`!) — `+25–33%` vs MTP-2 same-VRAM (`mean=3.74–4.10`)** |
+| Phase 4 Bespoke HIP Engine `256K Q4_0` MTP2 (`synth_ctx=0`) | `154.34` / — | `134.19` / — | 18,676 MiB | `+158.6%` (`+35.4% / +45.8%` vs Vulkan 256K) |
+| **Phase 4 Bespoke HIP Engine `256K Q4_0` (`250K` POPULATED!)** | **`144.48` (MTP-2) / `142.28` (DF2-4 @ 22/40 res)** | **`109.98`** / — | **18,686 MiB** | **True 250K KV populated (`+1` extra resident layer w/ DFlash2; `+3%` vs MTP-2 same-VRAM)** |
+| Phase 4 Bespoke HIP Engine `256K Q8_0` MTP2 (`0` / `250K` KV) | `127.45` / `106.17` | `102.17` / `99.26` | 18,707 MiB | `+11.8%` vs Vulkan 256K `q8_0` |
 
 - **Fast RDNA3 WMMA Chunked Prefill (`pp` / TTFT)**: **`1,412.9 t/s`** (`512` tok) / **`1,382.9 t/s`** (`1,024` tok, `0.74 s` TTFT) / **`1,299.9 t/s`** (`4,096` tok) at `64K` and **`1,285.2 / 1,267.7 / 1,204.9 t/s`** at `256K` (`~10–11×` faster than the original `T=4` prefill!) via hardware `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32` dense & expert-grouped MoE kernels, 2-layer double-buffered `dma_stream_` PCIe streaming for non-resident MoE layers, and single-pass batched `blk.40` MTP KV warmup.
-- **Zero desktop crashes** across 100+ runs on a single display-attached RX 7900 XT (`VramGuard` enforces `>= 1.5–1.77 GiB` live physical free VRAM via `sysfs`).
-- **100% verified**: `test_gguf_vram`, `test_kernels`, `test_attn_gdn`, and `test_parity` (100% exact greedy token parity `T=1` vs `MTP-3`) ALL PASS; `llama.cpp` `test-backend-ops` **640/640 PASS**.
+- **Zero desktop crashes** across 120+ runs on a single display-attached RX 7900 XT (`VramGuard` enforces `>= 1.75 GiB` live physical free VRAM via `sysfs`).
+- **100% verified**: `test_tokenizer`, `test_gguf_vram`, `test_kernels` (all 14 dynamic GGML formats + dynamic MoE `dir/grp/ptr`), `test_attn_gdn`, `test_parity`, and **`test_dflash2` (`64/64` exact token-for-token greedy parity `T=1` vs `DFlash2`, exact Top-16, stochastic multi-turn KV reuse)** ALL PASS; `llama.cpp` `test-backend-ops` **640/640 PASS**.
 
 ## Building & Running the Bespoke HIP Engine & OpenAI Server (`engine/`)
 
@@ -29,28 +30,31 @@ RDNA3 (`gfx1100`, AMD Radeon RX 7900 XT 20 GiB) optimization suite for **`Qwen4-
 cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release
 cmake --build engine/build -j "$(nproc)"
 
-# Unit tests & end-to-end T=1 vs MTP parity check
+# Unit tests & end-to-end T=1 vs MTP / DFlash2 parity checks
 ./engine/build/test_tokenizer
 ./engine/build/test_gguf_vram
 ./engine/build/test_kernels
 ./engine/build/test_attn_gdn
 ./engine/build/test_parity
+./engine/build/test_dflash2
 
-# OpenAI-compatible HTTP/SSE server (64K Q4_0 MTP-2, port 8080, 1.77 GiB VRAM free)
+# OpenAI-compatible HTTP/SSE server (64K Q4_0 + DFlash2-4, port 8080, >=1.75 GiB VRAM free)
 ./engine/build/qwen4_hip_server \
   -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --alias qwen4-35b-a3b -c 65536 --kv q4_0 --mtp 2 --draft-vocab 65536 \
+  --dflash2 /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf \
+  --alias qwen4-35b-a3b -c 65536 --kv q4_0 --mtp 4 --draft-vocab 65536 \
   --vram-margin 1792 --reasoning on --reasoning-preserve --host 0.0.0.0 --port 8080
 
-# 256K long-context OpenAI server (154.3 t/s empty, 144.5 t/s at FULL 250K populated KV!)
+# 256K long-context OpenAI server with DFlash2-4 (or omit --dflash2 & use --mtp 2 for blk.40 MTP)
 ./engine/build/qwen4_hip_server \
   -m /path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
-  --alias qwen4-35b-a3b-256k -c 262144 --kv q4_0 --mtp 2 --draft-vocab 65536 \
+  --dflash2 /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf \
+  --alias qwen4-35b-a3b-256k -c 262144 --kv q4_0 --mtp 4 --draft-vocab 65536 \
   --vram-margin 1792 --reasoning on --reasoning-preserve --host 0.0.0.0 --port 8080
 
 # Raw throughput benchmarks (64K & 256K empty / 250K populated)
-./engine/build/qwen4_hip_bench --ctx 65536  --kv q4_0 --mtp 2 --draft-vocab 65536 --graph 1 --workload all
-./engine/build/qwen4_hip_bench --ctx 262144 --synth-ctx 250000 --kv q4_0 --mtp 2 --draft-vocab 65536 --graph 1 --workload all
+./engine/build/qwen4_hip_bench --dflash2 /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf --ctx 65536  --kv q4_0 --mtp 4 --draft-vocab 65536 --graph 1 --workload all
+./engine/build/qwen4_hip_bench --dflash2 /path/to/dflash2-Qwen4-35B-A3B-Q8_0.gguf --ctx 262144 --synth-ctx 250000 --kv q4_0 --mtp 4 --draft-vocab 65536 --graph 1 --workload all
 ```
 
 ### `qwen4_hip_server` Features

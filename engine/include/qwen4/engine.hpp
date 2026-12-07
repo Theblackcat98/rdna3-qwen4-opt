@@ -1,5 +1,6 @@
 #pragma once
 
+#include "qwen4/dflash2.hpp"
 #include "qwen4/gguf.hpp"
 #include "qwen4/hip_check.hpp"
 #include "qwen4/kernels.hpp"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -19,7 +21,9 @@ struct EngineOptions {
     int         max_ctx          = 65536;
     KvQuantType kv_type          = KvQuantType::Q4_0;
     bool        enable_mtp       = true;
-    bool        use_ic_draft_head= true;  // 64K Q6_K Smart Infinity-Cache draft LM head (exact Q6_K, all special + top code/English!)
+    std::string dflash2_path;             // Optional DFlash2 GGUF path (auto-disables blk.40 MTP & enables T=1..8!)
+    int         max_draft_tokens = 0;     // 0 = auto (7 for DFlash2, 3 for MTP); >0 saves GDN snapshot VRAM!
+    bool        use_ic_draft_head= true;  // 64K exact-quant Smart Infinity-Cache draft LM head (all special + top code/English!)
     int         draft_vocab_size = 65536;
     size_t      vram_margin_mib  = 1792;  // Keep >= 1.75 GiB free for GNOME Wayland
     int         force_resident_moe = -1;  // -1 = auto from VramGuard; >=0 = override
@@ -130,6 +134,7 @@ public:
     void set_synthetic_context_len(int ctx_len);
 
     int pos() const { return pos_; }
+    bool has_dflash2() const { return dflash2_.is_loaded(); }
     const ModelConfig & config() const { return gguf_.config(); }
     const EngineStats & stats() const { return stats_; }
     void set_profile(bool enable) { profile_enabled_ = enable; prof_ = {}; }
@@ -289,6 +294,8 @@ private:
     void prefill_mtp_chunk(int pos0, int chunk);
     int32_t run_mtp_draft_step(int32_t token, const float * d_h_in, int pos_mtp, float * d_h_out,
                                bool compute_logits = true, bool need_logits = false);
+    void run_dflash2_draft(int32_t anchor_tok, int pos0, int n_draft, float temp,
+                           std::mt19937_64 * rng, DFlash2DraftOut & out);
     void restore_recurrent_snapshot(int snap_idx);
     void invalidate_graphs();
 
@@ -326,6 +333,11 @@ private:
 
     std::vector<LayerWeights> layers_; // 40 trunk + 1 optional blk.40 MTP
     MtpExtraWeights           mtp_w_;
+    DFlash2Model              dflash2_;
+    int                       tap_slot_for_layer_[40] = {};
+    DeviceBuffer              d_dflash_taps_;     // [kPrefillT, n_taps * 2048] F32 (20 MiB when DFlash2 active)
+    DeviceBuffer              d_dflash_embd_;     // [kMaxT, 2048] F32
+    PinnedBuffer              h_dflash_embd_pin_; // [kMaxT, 2048] F32
 
     // Persistent States & Caches
     std::vector<GdnState> gdn_states_;      // indexed by layer 0..39 (non-empty for GDN)

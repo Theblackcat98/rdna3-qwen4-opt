@@ -25,8 +25,9 @@ add_library(qwen4_kernels STATIC
     src/kernels_quant_dyn.hip
     src/kernels_fused.hip
     src/kernels_attn_gdn.hip
+    src/kernels_dflash2.hip
 )
-set_source_files_properties(src/kernels_quant.hip src/kernels_quant_dyn.hip src/kernels_fused.hip src/kernels_attn_gdn.hip PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/kernels_quant.hip src/kernels_quant_dyn.hip src/kernels_fused.hip src/kernels_attn_gdn.hip src/kernels_dflash2.hip PROPERTIES LANGUAGE HIP)
 target_include_directories(qwen4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(qwen4_kernels PUBLIC qwen4_core PRIVATE hip::device)
 target_compile_options(qwen4_kernels PRIVATE
@@ -58,6 +59,7 @@ target_compile_options(test_attn_gdn PRIVATE
 
 add_library(qwen4_engine STATIC
     src/engine.cpp
+    src/dflash2.cpp
 )
 target_include_directories(qwen4_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(qwen4_engine PUBLIC qwen4_kernels qwen4_core hip::host)
@@ -67,6 +69,13 @@ add_executable(test_parity tests/test_parity.hip)
 set_source_files_properties(tests/test_parity.hip PROPERTIES LANGUAGE HIP)
 target_link_libraries(test_parity PRIVATE qwen4_engine hip::device)
 target_compile_options(test_parity PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
+)
+
+add_executable(test_dflash2 tests/test_dflash2.hip)
+set_source_files_properties(tests/test_dflash2.hip PROPERTIES LANGUAGE HIP)
+target_link_libraries(test_dflash2 PRIVATE qwen4_engine hip::device)
+target_compile_options(test_dflash2 PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3 --offload-arch=gfx1100 -ffast-math -munsafe-fp-atomics>
 )
 

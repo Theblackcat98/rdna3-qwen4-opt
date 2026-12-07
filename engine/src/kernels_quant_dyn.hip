@@ -1192,7 +1192,7 @@ void launch_lm_head_argmax_dyn(
     int32_t * out_ids, const int32_t * id_map,
     int M, int K, int T, hipStream_t stream)
 {
-    if (type == GgmlType::Q6_K && K == 2048 && T <= 4) {
+    if (type == GgmlType::Q6_K && K == 2048 && T <= 8) {
         launch_gemv_q6_k_argmax(static_cast<const BlockQ6_K *>(W), x, out_ids, id_map, M, K, T, stream);
         return;
     }
@@ -1222,7 +1222,7 @@ void launch_moe_swiglu_q8_dyn(
     const BlockQ8_1 * x, const int32_t * expert_ids,
     BlockQ8_1 * act_q8_out, int M, int K, int n_used, int T, hipStream_t stream)
 {
-    if (type == GgmlType::IQ4_XS && T <= 4) {
+    if (type == GgmlType::IQ4_XS && T <= 8) {
         if (T == 1) {
             launch_moe_iq4_xs_swiglu_q8(static_cast<const BlockIQ4_XS *>(W_gate),
                                         static_cast<const BlockIQ4_XS *>(W_up),
@@ -1234,7 +1234,7 @@ void launch_moe_swiglu_q8_dyn(
         }
         return;
     }
-    if (type == GgmlType::Q5_K && T <= 4) {
+    if (type == GgmlType::Q5_K && T <= 8) {
         launch_moe_q5_k_swiglu_q8(static_cast<const BlockQ5_K *>(W_gate),
                                   static_cast<const BlockQ5_K *>(W_up),
                                   x, expert_ids, act_q8_out, M, K, n_used, T, stream);
@@ -1258,7 +1258,7 @@ void launch_moe_swiglu_q8_ptrs_dyn(
     const BlockQ8_1 * x, BlockQ8_1 * act_q8_out,
     int M, int K, int n_used, int T, hipStream_t stream)
 {
-    if (type == GgmlType::IQ4_XS && T <= 4) {
+    if (type == GgmlType::IQ4_XS && T <= 8) {
         launch_moe_iq4_xs_swiglu_q8_ptrs(reinterpret_cast<const BlockIQ4_XS * const *>(gate_ptrs),
                                          reinterpret_cast<const BlockIQ4_XS * const *>(up_ptrs),
                                          x, act_q8_out, M, K, n_used, T, stream);

@@ -34,6 +34,7 @@ int main(int argc, char ** argv) {
         } else if (a == "--synth-ctx" && i + 1 < argc) synth_ctx = std::atoi(argv[++i]);
         else if (a == "--n-gen" && i + 1 < argc) n_gen = std::atoi(argv[++i]);
         else if (a == "--mtp" && i + 1 < argc) n_draft = std::atoi(argv[++i]);
+        else if (a == "--dflash2" && i + 1 < argc) opts.dflash2_path = argv[++i];
         else if (a == "--ic-head" && i + 1 < argc) opts.use_ic_draft_head = (std::atoi(argv[++i]) != 0);
         else if (a == "--draft-vocab" && i + 1 < argc) opts.draft_vocab_size = std::atoi(argv[++i]);
         else if (a == "--graph" && i + 1 < argc) use_graph = (std::atoi(argv[++i]) != 0);
@@ -43,6 +44,7 @@ int main(int argc, char ** argv) {
         else if (a == "--workload" && i + 1 < argc) workload = argv[++i];
     }
 
+    if (n_draft > 0) opts.max_draft_tokens = n_draft;
     qwen4::Qwen4Engine engine;
     engine.load(model_path, opts);
     engine.set_use_hip_graph(use_graph);
@@ -140,14 +142,16 @@ int main(int argc, char ** argv) {
             const double mean_len = ms.verify_calls ? (double)ms.total_tokens / (double)ms.verify_calls : 0.0;
             const double mtp_hit = 100.0 * (double)engine.stats().moe_cache_hits /
                 std::max<double>(1.0, (double)(engine.stats().moe_cache_hits + engine.stats().moe_cache_misses));
-            std::printf("  MTP-%d (%d toks): %7.2f ms | %6.2f t/s | acc=%.1f%% (%llu/%llu) mean=%.2f [s0=%.0f%% s1=%.0f%% s2=%.0f%%] | MoE cache %.1f%% hit\n",
-                        n_draft, n_gen, ms.decode_ms, mtp_tps, acc_pct,
+            const char * spec_name = engine.has_dflash2() ? "DF2" : "MTP";
+            std::printf("  %s-%d (%d toks): %7.2f ms | %6.2f t/s | acc=%.1f%% (%llu/%llu) mean=%.2f [",
+                        spec_name, n_draft, n_gen, ms.decode_ms, mtp_tps, acc_pct,
                         (unsigned long long)ms.draft_accepted, (unsigned long long)ms.draft_proposed,
-                        mean_len,
-                        ms.verify_calls ? 100.0 * (double)ms.acc_by_slot[0] / (double)ms.verify_calls : 0.0,
-                        ms.verify_calls ? 100.0 * (double)ms.acc_by_slot[1] / (double)ms.verify_calls : 0.0,
-                        ms.verify_calls ? 100.0 * (double)ms.acc_by_slot[2] / (double)ms.verify_calls : 0.0,
-                        mtp_hit);
+                        mean_len);
+            for (int s = 0; s < n_draft && s < 8; ++s) {
+                std::printf("%ss%d=%.0f%%", s ? " " : "", s,
+                            ms.verify_calls ? 100.0 * (double)ms.acc_by_slot[s] / (double)ms.verify_calls : 0.0);
+            }
+            std::printf("] | MoE cache %.1f%% hit\n", mtp_hit);
 
             if (do_profile) {
                 engine.reset_kv_and_state();
@@ -160,9 +164,10 @@ int main(int argc, char ** argv) {
                 const auto & p = engine.profile();
                 const double n_v = std::max<double>(1.0, (double)p.trunk_calls);
                 const double n_m = std::max<double>(1.0, (double)p.mtp_calls);
-                std::printf("  Profile per verify (T=%d): resident=%.2f ms | cached=%.2f ms | head=%.2f ms | cpu=%.2f ms | mtp_step=%.2f ms (x%d)\n",
+                std::printf("  Profile per verify (T=%d): resident=%.2f ms | cached=%.2f ms | head=%.2f ms | cpu=%.2f ms | %s=%.2f ms (x%d)\n",
                             n_draft + 1, p.resident_ms / n_v, p.cached_ms / n_v, p.head_ms / n_v,
-                            p.cpu_gather_ms / n_v, p.mtp_draft_ms / n_m, n_draft);
+                            p.cpu_gather_ms / n_v, engine.has_dflash2() ? "dflash2" : "mtp_step",
+                            p.mtp_draft_ms / n_m, engine.has_dflash2() ? 1 : n_draft);
             }
         }
     };

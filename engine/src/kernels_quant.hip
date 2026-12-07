@@ -381,6 +381,71 @@ void kernel_gemv_q8_0_swiglu_q8(
     }
 }
 
+// Batched Q8_0 Gate+Up+SwiGLU -> BlockQ8_1 (T=2..8): reads W_gate & W_up ONCE across all T tokens!
+// Cuts DFlash2 FFN + Trunk Shared-Expert DRAM bandwidth by 3x-8x!
+template <int T_COLS>
+__global__ __launch_bounds__(256)
+void kernel_gemv_q8_0_swiglu_q8_batched(
+    const BlockQ8_0 * __restrict__ W_gate,
+    const BlockQ8_0 * __restrict__ W_up,
+    const BlockQ8_1 * __restrict__ X,
+    float * __restrict__ Y_f32,
+    BlockQ8_1 * __restrict__ Y_q8,
+    int M, int K)
+{
+    __shared__ float s_out[T_COLS][32];
+    const int nb      = K >> 5;
+    const int nb_out  = M >> 5;
+    const int out_blk = blockIdx.x;
+    const int wave_id = threadIdx.x >> 5; // 0..7
+    const int lane    = threadIdx.x & 31;
+    const int b_off   = lane >> 2;
+    const int q_off   = (lane & 3) * 8;
+
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        const int r_loc = r_it * 8 + wave_id;
+        const int row   = out_blk * 32 + r_loc;
+        const BlockQ8_0 * wg = W_gate + (size_t)row * nb;
+        const BlockQ8_0 * wu = W_up   + (size_t)row * nb;
+        float ag[T_COLS], au[T_COLS];
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+
+        for (int b = b_off; b < nb; b += 8) {
+            const float dg = fp16_to_f32(wg[b].d);
+            const int g0 = load_i32_unaligned(wg[b].qs + q_off);
+            const int g1 = load_i32_unaligned(wg[b].qs + q_off + 4);
+            const float du = fp16_to_f32(wu[b].d);
+            const int u0 = load_i32_unaligned(wu[b].qs + q_off);
+            const int u1 = load_i32_unaligned(wu[b].qs + q_off + 4);
+
+            #pragma unroll
+            for (int t = 0; t < T_COLS; ++t) {
+                const BlockQ8_1 & xb = X[(size_t)t * nb + b];
+                const float dx = fp16_to_f32(xb.d);
+                const int x0 = load_i32_aligned(xb.qs + q_off);
+                const int x1 = load_i32_aligned(xb.qs + q_off + 4);
+                ag[t] += (dg * dx) * (float)sdot4(g1, x1, sdot4(g0, x0, 0));
+                au[t] += (du * dx) * (float)sdot4(u1, x1, sdot4(u0, x0, 0));
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < T_COLS; ++t) {
+            const float sg = warp_sum32(ag[t]);
+            const float su = warp_sum32(au[t]);
+            if (lane == 0) s_out[t][r_loc] = silu_f32(sg) * su;
+        }
+    }
+    __syncthreads();
+
+    if (wave_id < T_COLS) {
+        const float v = s_out[wave_id][lane];
+        if (Y_f32) Y_f32[(size_t)wave_id * M + out_blk * 32 + lane] = v;
+        wave32_store_q8_1(v, Y_q8 + (size_t)wave_id * nb_out + out_blk, lane);
+    }
+}
+
 template <int T_COLS>
 __global__ __launch_bounds__(128)
 void kernel_gemv_q8_0_swiglu(
@@ -1160,8 +1225,8 @@ struct QuantArgmaxScratch {
     bool ready = false;
     void ensure() {
         if (!ready) {
-            part_val.alloc((size_t)4 * 32768 * sizeof(float));
-            part_id.alloc((size_t)4 * 32768 * sizeof(int32_t));
+            part_val.alloc((size_t)8 * 32768 * sizeof(float));
+            part_id.alloc((size_t)8 * 32768 * sizeof(int32_t));
             ready = true;
         }
     }
@@ -3465,31 +3530,39 @@ void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
         hipLaunchKernelGGL(kernel_wmma_q8_0, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
-    if (T > 4) {
-        dim3 grid((M + 7) / 8, (T + 15) / 16), block(256);
-        hipLaunchKernelGGL(kernel_gemm_q8_0_batched, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
-        return;
-    }
-    // Use 1-WG-per-row 8-wave kernel when M <= 512 and K >= 2048 so all 42 WGPs stay saturated!
-    if (M <= 512 && K >= 2048) {
+    // Use 1-WG-per-row 8-wave kernel when M <= 512 and K >= 2048 so all 42 WGPs stay saturated (T=1..8)!
+    if (T <= 8 && M <= 512 && K >= 2048) {
         dim3 grid(M), block(256);
         switch (T) {
             case 1: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
             case 2: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<2>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
             case 3: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<3>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
             case 4: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 5: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<5>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 6: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<6>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 7: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<7>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 8: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<8>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
             default: throw std::runtime_error("launch_gemv_q8_0: invalid T");
         }
         return;
     }
-    if (T >= 2 && T <= 4 && (K & 31) == 0) {
+    if (T >= 2 && T <= 8 && (K & 31) == 0) {
         dim3 grid((M + 15) / 16), block(256);
         switch (T) {
             case 2: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<2>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
             case 3: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<3>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
             case 4: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 5: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<5>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 6: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<6>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 7: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<7>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 8: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<8>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
             default: break;
         }
+        return;
+    }
+    if (T > 4) {
+        dim3 grid((M + 7) / 8, (T + 15) / 16), block(256);
+        hipLaunchKernelGGL(kernel_gemm_q8_0_batched, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
     dim3 grid((M + 7) / 8), block(128);
@@ -3509,20 +3582,24 @@ void launch_gemv_q5_k(const BlockQ5_K * W, const BlockQ8_1 * x, float * y,
         hipLaunchKernelGGL(kernel_wmma_q5_k, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
-    if (T > 4) {
-        dim3 grid((M + 7) / 8, (T + 15) / 16), block(256);
-        hipLaunchKernelGGL(kernel_gemm_q5_k_batched, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
-        return;
-    }
-    if (K == 2048 && M >= 256) {
+    if (T <= 8 && K == 2048 && M >= 256) {
         dim3 grid((M + 7) / 8), block(256);
         switch (T) {
             case 1: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<1>, grid, block, 0, stream, W, x, y, M, scale_const); break;
             case 2: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<2>, grid, block, 0, stream, W, x, y, M, scale_const); break;
             case 3: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<3>, grid, block, 0, stream, W, x, y, M, scale_const); break;
             case 4: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<4>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 5: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<5>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 6: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<6>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 7: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<7>, grid, block, 0, stream, W, x, y, M, scale_const); break;
+            case 8: hipLaunchKernelGGL(kernel_gemv_q5_k_k2048_lds<8>, grid, block, 0, stream, W, x, y, M, scale_const); break;
             default: throw std::runtime_error("launch_gemv_q5_k: invalid T");
         }
+        return;
+    }
+    if (T > 4) {
+        dim3 grid((M + 7) / 8, (T + 15) / 16), block(256);
+        hipLaunchKernelGGL(kernel_gemm_q5_k_batched, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
     dim3 block(128);
@@ -3546,20 +3623,24 @@ void launch_gemv_q6_k(const BlockQ6_K * W, const BlockQ8_1 * x, float * y,
         hipLaunchKernelGGL(kernel_wmma_q6_k, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
-    if (T > 4) {
-        dim3 grid((M + 7) / 8, (T + 15) / 16), block(256);
-        hipLaunchKernelGGL(kernel_gemm_q6_k_batched, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
-        return;
-    }
-    if (K == 2048 && M >= 256) {
+    if (T <= 8 && K == 2048 && M >= 256) {
         dim3 block(256);
         switch (T) {
             case 1: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<1, false, 1>), dim3((M + 7) / 8),   block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
             case 2: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<2, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
             case 3: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<3, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
             case 4: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<4, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            case 5: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<5, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            case 6: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<6, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            case 7: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<7, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
+            case 8: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<8, false, 4>), dim3((M + 31) / 32), block, 0, stream, W, x, y, nullptr, nullptr, M, scale_const); break;
             default: throw std::runtime_error("launch_gemv_q6_k: invalid T");
         }
+        return;
+    }
+    if (T > 4) {
+        dim3 grid((M + 7) / 8, (T + 15) / 16), block(256);
+        hipLaunchKernelGGL(kernel_gemm_q6_k_batched, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
     dim3 grid((M + 7) / 8), block(128);
@@ -3574,7 +3655,7 @@ void launch_gemv_q6_k(const BlockQ6_K * W, const BlockQ8_1 * x, float * y,
 
 void launch_gemv_q6_k_argmax(const BlockQ6_K * W, const BlockQ8_1 * x, int32_t * out_ids,
                              const int32_t * id_map, int M, int K, int T, hipStream_t stream) {
-    if (K != 2048 || T < 1 || T > 4) throw std::runtime_error("launch_gemv_q6_k_argmax: requires K==2048 and 1<=T<=4");
+    if (K != 2048 || T < 1 || T > 8) throw std::runtime_error("launch_gemv_q6_k_argmax: requires K==2048 and 1<=T<=8");
     g_qargmax_scratch.ensure();
     const int n_parts = (T == 1) ? ((M + 7) / 8) : ((M + 31) / 32);
     dim3 grid(n_parts), block(256);
@@ -3585,6 +3666,10 @@ void launch_gemv_q6_k_argmax(const BlockQ6_K * W, const BlockQ8_1 * x, int32_t *
         case 2: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<2, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
         case 3: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<3, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
         case 4: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<4, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 5: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<5, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 6: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<6, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 7: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<7, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
+        case 8: hipLaunchKernelGGL((kernel_gemv_q6_k_k2048_lds<8, true, 4>), grid, block, 0, stream, W, x, nullptr, pv, pi, M, 1.0f); break;
         default: break;
     }
     hipLaunchKernelGGL(kernel_argmax_part_finalize, dim3(T), dim3(256), 0, stream,
@@ -3634,7 +3719,7 @@ void launch_gemv_q6_k_shortk256(const BlockQ6_K * W, const float * x, float * y,
         }
         return;
     }
-    if (T > 4) {
+    if (T > 8) {
         dim3 grid((M + 7) / 8, (T + 7) / 8), block(256);
         if (pre_silu) {
             hipLaunchKernelGGL((kernel_gemm_q6_k_shortk256_batched<true>), grid, block, 0, stream, W, x, y, M, T, x_stride_floats);
@@ -3650,6 +3735,10 @@ void launch_gemv_q6_k_shortk256(const BlockQ6_K * W, const float * x, float * y,
             case 2: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<2, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
             case 3: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<3, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
             case 4: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<4, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 5: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<5, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 6: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<6, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 7: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<7, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 8: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<8, true>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
             default: throw std::runtime_error("launch_gemv_q6_k_shortk256: invalid T");
         }
     } else {
@@ -3658,6 +3747,10 @@ void launch_gemv_q6_k_shortk256(const BlockQ6_K * W, const float * x, float * y,
             case 2: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<2, false>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
             case 3: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<3, false>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
             case 4: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<4, false>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 5: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<5, false>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 6: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<6, false>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 7: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<7, false>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
+            case 8: hipLaunchKernelGGL((kernel_gemv_q6_k_shortk256<8, false>), grid, block, 0, stream, W, x, y, M, x_stride_floats); break;
             default: throw std::runtime_error("launch_gemv_q6_k_shortk256: invalid T");
         }
     }
@@ -3672,6 +3765,20 @@ void launch_gemv_q8_0_swiglu(const BlockQ8_0 * W_gate, const BlockQ8_0 * W_up, c
         return;
     }
     if (y_q8 != nullptr && (M % 32) == 0) {
+        if (T >= 2 && T <= 8) {
+            dim3 grid(M / 32), block(256);
+            switch (T) {
+                case 2: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8_batched<2>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
+                case 3: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8_batched<3>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
+                case 4: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8_batched<4>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
+                case 5: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8_batched<5>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
+                case 6: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8_batched<6>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
+                case 7: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8_batched<7>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
+                case 8: hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8_batched<8>, grid, block, 0, stream, W_gate, W_up, x, y_f32, y_q8, M, K); break;
+                default: break;
+            }
+            return;
+        }
         dim3 grid(M / 32, T), block(256);
         hipLaunchKernelGGL(kernel_gemv_q8_0_swiglu_q8, grid, block, 0, stream,
                            W_gate, W_up, x, y_f32, y_q8, M, K);
@@ -3751,8 +3858,16 @@ void launch_moe_iq4_xs_swiglu_q8_dedup(
         return;
     }
     dim3 grid(M / 32, n_used * T), block(256);
-    hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_dedup<4>, grid, block, 0, stream,
-                       W_gate, W_up, x, expert_ids, act_q8_out, M, K, n_used, T);
+    if (T <= 4) {
+        hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_dedup<4>, grid, block, 0, stream,
+                           W_gate, W_up, x, expert_ids, act_q8_out, M, K, n_used, T);
+    } else if (T == 5) {
+        hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_dedup<5>, grid, block, 0, stream,
+                           W_gate, W_up, x, expert_ids, act_q8_out, M, K, n_used, T);
+    } else {
+        hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_dedup<8>, grid, block, 0, stream,
+                           W_gate, W_up, x, expert_ids, act_q8_out, M, K, n_used, T);
+    }
 }
 
 void launch_moe_q5_k_swiglu_q8(
@@ -3826,13 +3941,21 @@ void launch_moe_iq4_xs_swiglu_q8_ptrs(
     const BlockIQ4_XS * const * gate_ptrs, const BlockIQ4_XS * const * up_ptrs,
     const BlockQ8_1 * x, BlockQ8_1 * act_q8_out,
     int M, int K, int n_used, int T, hipStream_t stream) {
-    if (T == 1 || T > 4) {
+    if (T == 1 || T > 8) {
         dim3 grid(M / 32, n_used * T), block(128);
         hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_ptrs, grid, block, 0, stream,
                            gate_ptrs, up_ptrs, x, act_q8_out, M, K, n_used);
-    } else {
+    } else if (T <= 4) {
         dim3 grid(M / 32, n_used * T), block(256);
         hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_ptrs_dedup<4>, grid, block, 0, stream,
+                           gate_ptrs, up_ptrs, x, act_q8_out, M, K, n_used, T);
+    } else if (T == 5) {
+        dim3 grid(M / 32, n_used * T), block(256);
+        hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_ptrs_dedup<5>, grid, block, 0, stream,
+                           gate_ptrs, up_ptrs, x, act_q8_out, M, K, n_used, T);
+    } else {
+        dim3 grid(M / 32, n_used * T), block(256);
+        hipLaunchKernelGGL(kernel_moe_iq4_xs_swiglu_q8_ptrs_dedup<8>, grid, block, 0, stream,
                            gate_ptrs, up_ptrs, x, act_q8_out, M, K, n_used, T);
     }
 }

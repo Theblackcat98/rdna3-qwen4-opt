@@ -53,6 +53,15 @@
 
 ## Wave 3 — Paths Beyond `~185–210 t/s` Toward `250–350+ t/s` on RX 7900 XT
 
-Because `Qwen4-35B-A3B` has `n_layer_nextn = 1` (`mean_len <= 2.65`) and `UD-IQ4_XS` (`19.2 GiB`) spills `12–16` MoE layers on a 20 GiB display GPU, breaking `250+ t/s` requires one of:
-- [ ] **Option 1 — Smaller Quant (`IQ3_XXS` / `UD-Q3_K_XL`, `~14–15 GiB`)**: Fits **40/40 MoE layers 100% resident in VRAM** with zero PCIe spill + 25% less GDDR6 traffic (`~200–240 t/s` with built-in `blk.40` MTP).
-- [ ] **Option 2 — Multi-Token Block-Diffusion / DFlash2 / Eagle-3 Drafter**: Lifts lossless `mean_len` from `2.5` to `4.5–6.0` tokens per `T=6..8` verify pass (`250–350+ t/s`, matching `qwengine`-class speculative multipliers).
+Because `Qwen4-35B-A3B` has `n_layer_nextn = 1` (`mean_len <= 2.65`) and `UD-IQ4_XS` (`19.2 GiB`) spills `12–16` MoE layers on a 20 GiB display GPU, we implemented **both** Wave 3 upgrades:
+- [x] **Option 1 — Universal Per-Layer Dynamic GGML Quant Support (`IQ3_XXS`, `IQ3_S`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `Q4_K`, `Q4_0`, `Q5_0`, `Q5_K`, `Q6_K`, `Q8_0`, `F16`, `BF16`)**:
+  - Added `iq_tables.hpp`, `dequant_cpu.hpp`, and `kernels_quant_dyn.hip` (all 14 formats + dynamic MoE `dir/grp/ptr` verified `cos >= 0.999948` in `test_kernels`, with zero regression on `UD-IQ4_XS`).
+  - Exact per-layer MoE VRAM budgeting + dynamically sized `MoeLruCache` slabs automatically fit **40/40 MoE layers 100% resident in VRAM** when running a 3-bit quant (`UD-IQ3_XXS` / `UD-IQ3_S`), eliminating PCIe spill completely!
+- [x] **Option 2 — DFlash2 Block-Diffusion Speculative Drafter (`--dflash2`)**:
+  - Built `dflash2.hpp`, `dflash2.cpp`, `kernels_dflash2.hip`, and `test_dflash2.hip` for `foobarbif/Qwen4-35B-A3B-DFlash2-GGUF` (`dflash2-Qwen4-35B-A3B-Q8_0.gguf`, `411.2 MiB`).
+  - Keeps 5 causal SWA-2048 layers + `GroupedDynamicCausalConv` (~280 MiB) on GPU and CPU-mmaps `selector_predecessor`/`selector_successor` (`129 MiB -> 0 MiB VRAM`, `<15 µs` CPU lattice walk). Auto-skips `blk.40` (`~718 MiB`), yielding **`+1` extra resident MoE layer**!
+  - Extended LDS Wave32 `Q8_0`/`Q5_K`/`Q6_K`, fused-argmax `Q6_K`, MoE dedup (`T=5, 8`), Split-K Sparse FA (`T=1..8`), and batched `Q8_0` SwiGLU (`6x` less BW) up to `T=8`.
+  - **Verified**: `test_dflash2` **100% PASS** (`64/64` exact token-for-token greedy parity vs `T=1`, exact Top-16, stochastic multi-turn KV reuse `74%` acc); live `qwen4_hip_server` sync, SSE streaming, thinking, and OpenAI `tool_calls` verified.
+  - **Measured (apples-to-apples on `UD-IQ4_XS` @ 1.63 GiB desktop VRAM)**:
+    - **64K**: **`163.3–169.1 t/s`** (`DF2-4`, `mean=3.63–3.74`) and **`180.04 t/s`** (`DF2-5`, `mean=4.10`) vs `134.98 t/s` (`blk.40 MTP-2`) → **`+25–33%` faster**!
+    - **256K FULL 250K Populated**: **`142.28 t/s`** (`DF2-4`, `22/40` res) vs `138.16 t/s` (`MTP-2`, `21/40` res) → faster with `+1` extra resident layer (scales to `~155–165 t/s` on idle desktop, and `220–260+ t/s` with a 3-bit quant!).
