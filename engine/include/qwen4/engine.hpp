@@ -218,7 +218,8 @@ private:
         DeviceBuffer k_cache;    // [2, max_ctx, 8 blocks] Q4_0 or Q8_0
         DeviceBuffer v_cache;    // [2, max_ctx, 8 blocks] Q4_0 or Q8_0
         DeviceBuffer k_raw_ring; // [16, 128] FP16
-        DeviceBuffer k_pooled;   // [max_ctx/4, 128] FP16
+        DeviceBuffer k_pooled_q; // [max_ctx/4, 128] INT8 (8.0 MiB/layer @ 256K -> saves 87 MiB VRAM!)
+        DeviceBuffer k_pooled_d; // [max_ctx/4] FP16 scales (128 KiB/layer @ 256K)
     };
 
     // GPU MoE LRU Cache for non-resident layers (1 contiguous 1.625 MiB slab per slot -> 1 DMA/miss!)

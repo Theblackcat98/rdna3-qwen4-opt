@@ -209,19 +209,28 @@ int main() {
         const float eps = 1e-6f;
         const float rope_base = 1e7f;
 
-        // Allocate ONE layer's 256K Q4_0 KV cache (72 MiB K + 72 MiB V) + pooled indexer keys (16 MiB)
+        // Allocate ONE layer's 256K Q4_0 KV cache (72 MiB K + 72 MiB V) + INT8 pooled indexer keys (8.125 MiB)
         const size_t kv_bytes_q4 = (size_t)2 * max_ctx * 8 * sizeof(qwen4::BlockQ4_0);
         qwen4::DeviceBuffer d_k_cache(kv_bytes_q4), d_v_cache(kv_bytes_q4);
-        qwen4::DeviceBuffer d_k_ring(16 * 128 * 2), d_k_pool((size_t)(max_ctx / 4) * 128 * 2);
+        qwen4::DeviceBuffer d_k_ring(16 * 128 * 2);
+        qwen4::DeviceBuffer d_k_pool_q((size_t)(max_ctx / 4) * 128 * sizeof(int8_t));
+        qwen4::DeviceBuffer d_k_pool_d((size_t)(max_ctx / 4) * sizeof(uint16_t));
         qwen4::DeviceBuffer d_scores((size_t)4 * (max_ctx / 4) * 4), d_sel(4 * 512 * 4);
         HIP_CHECK(hipMemset(d_k_cache.ptr, 0, kv_bytes_q4));
         HIP_CHECK(hipMemset(d_v_cache.ptr, 0, kv_bytes_q4));
         HIP_CHECK(hipMemset(d_k_ring.ptr, 0, d_k_ring.bytes));
 
-        // Populate d_k_pool with random FP16 pooled keys so Radix Top-512 does real work across 62,500 blocks!
-        std::vector<uint16_t> h_kpool((size_t)n_pool * 128);
-        for (auto & u : h_kpool) u = f32_to_fp16_cpu(dist(rng));
-        HIP_CHECK(hipMemcpy(d_k_pool.ptr, h_kpool.data(), h_kpool.size() * 2, hipMemcpyHostToDevice));
+        // Populate d_k_pool_q/d with random INT8 pooled keys so Radix Top-512 does real work across 62,500 blocks!
+        std::vector<int8_t> h_kpool_q((size_t)n_pool * 128);
+        std::vector<uint16_t> h_kpool_d((size_t)n_pool);
+        for (int b = 0; b < n_pool; ++b) {
+            h_kpool_d[b] = f32_to_fp16_cpu(0.5f / 127.0f);
+            for (int d = 0; d < 128; ++d) {
+                h_kpool_q[(size_t)b * 128 + d] = (int8_t)std::max(-127, std::min(127, (int)std::lrint(dist(rng) * 254.0f)));
+            }
+        }
+        HIP_CHECK(hipMemcpy(d_k_pool_q.ptr, h_kpool_q.data(), h_kpool_q.size(), hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_k_pool_d.ptr, h_kpool_d.data(), h_kpool_d.size() * 2, hipMemcpyHostToDevice));
 
         auto h_q_full = rand_vec(16 * 512);
         auto h_k_in   = rand_vec(2 * 256);
@@ -251,7 +260,7 @@ int main() {
         // Verify Top-512 selection exactness against CPU sort!
         qwen4::launch_qsa_indexer_update_and_select(
             d_ikraw.as<float>(), d_iq.as<float>(), d_ikn.as<float>(), d_iqn.as<float>(),
-            d_k_ring.as<uint16_t>(), d_k_pool.as<uint16_t>(),
+            d_k_ring.as<uint16_t>(), d_k_pool_q.as<int8_t>(), d_k_pool_d.as<uint16_t>(),
             d_scores.as<float>(), d_sel.as<int32_t>(),
             test_pos, 1, 512, rope_base, eps, stream);
         HIP_CHECK(hipStreamSynchronize(stream));
@@ -270,11 +279,11 @@ int main() {
         for (int b : h_sel) min_sel_score = std::min(min_sel_score, h_scores[b]);
         bool topk_ok = (min_sel_score >= kth_score - 1e-5f);
 
-        // Benchmark FULL QSA at 250K context (Indexer + Top-512 + Sparse FlashAttn Q4_0)!
+        // Benchmark FULL QSA at 250K context (INT8 sdot4 Indexer + Top-512 + Sparse FlashAttn Q4_0)!
         double us_idx = bench_us(stream, [&]() {
             qwen4::launch_qsa_indexer_update_and_select(
                 d_ikraw.as<float>(), d_iq.as<float>(), d_ikn.as<float>(), d_iqn.as<float>(),
-                d_k_ring.as<uint16_t>(), d_k_pool.as<uint16_t>(),
+                d_k_ring.as<uint16_t>(), d_k_pool_q.as<int8_t>(), d_k_pool_d.as<uint16_t>(),
                 d_scores.as<float>(), d_sel.as<int32_t>(),
                 test_pos, 1, 512, rope_base, eps, stream);
         });

@@ -378,13 +378,15 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
 
     const size_t kv_blk_sz = (opts_.kv_type == KvQuantType::Q4_0) ? sizeof(BlockQ4_0) : sizeof(BlockQ8_0);
     const size_t kv_layer_bytes = (size_t)2 * opts_.max_ctx * 8 * kv_blk_sz;
-    const size_t pool_layer_bytes = (size_t)(opts_.max_ctx / 4) * 128 * sizeof(uint16_t);
+    const size_t pool_q_bytes   = (size_t)(opts_.max_ctx / 4) * 128 * sizeof(int8_t);
+    const size_t pool_d_bytes   = (size_t)(opts_.max_ctx / 4) * sizeof(uint16_t);
     for (int il = 0; il < n_total_layers; ++il) {
         if (!layers_[il].is_recurrent) {
             qsa_caches_[il].k_cache.alloc(kv_layer_bytes);
             qsa_caches_[il].v_cache.alloc(kv_layer_bytes);
             qsa_caches_[il].k_raw_ring.alloc(16 * 128 * sizeof(uint16_t));
-            qsa_caches_[il].k_pooled.alloc(pool_layer_bytes);
+            qsa_caches_[il].k_pooled_q.alloc(pool_q_bytes);
+            qsa_caches_[il].k_pooled_d.alloc(pool_d_bytes);
         }
     }
 
@@ -465,10 +467,16 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     } else if (rem_mib >= (size_t)n_trunk * moe_layer_mib) {
         n_res = n_trunk;
     } else {
-        // Reserve >= 1890 MiB for GPU MoE LRU cache (keeps 28/40 res @ 64K + 24/40 res w/ 1380+ slots @ 256K!)
-        const size_t min_cache_mib = 1890;
-        if (rem_mib > min_cache_mib) {
-            n_res = std::min(n_trunk, (int)((rem_mib - min_cache_mib) / moe_layer_mib));
+        // Principled cache sizing: reserve >= max(1600, 136 MiB/cached-layer) so hit rate stays ~94-97%
+        // (keeps 29/40 res @ 4K with ~1150 slots, 28/40 @ 64K with ~1200 slots, 24/40 @ 256K with ~1434 slots!)
+        n_res = 0;
+        for (int cand = n_trunk - 1; cand >= 0; --cand) {
+            const size_t res_need   = (size_t)cand * moe_layer_mib;
+            const size_t cache_need = std::max<size_t>(1600, (size_t)(n_trunk - cand) * 136);
+            if (rem_mib >= res_need + cache_need) {
+                n_res = cand;
+                break;
+            }
         }
     }
 
@@ -569,9 +577,10 @@ void Qwen4Engine::set_synthetic_context_len(int ctx_len) {
     }
     // Zero-init KV and pooled keys up to ctx_len so QSA indexer & sparse FA scan full ctx_len!
     for (auto & q : qsa_caches_) {
-        if (q.k_cache.ptr)  HIP_CHECK(hipMemsetAsync(q.k_cache.ptr,  0, q.k_cache.bytes,  stream_));
-        if (q.v_cache.ptr)  HIP_CHECK(hipMemsetAsync(q.v_cache.ptr,  0, q.v_cache.bytes,  stream_));
-        if (q.k_pooled.ptr) HIP_CHECK(hipMemsetAsync(q.k_pooled.ptr, 0, q.k_pooled.bytes, stream_));
+        if (q.k_cache.ptr)    HIP_CHECK(hipMemsetAsync(q.k_cache.ptr,    0, q.k_cache.bytes,    stream_));
+        if (q.v_cache.ptr)    HIP_CHECK(hipMemsetAsync(q.v_cache.ptr,    0, q.v_cache.bytes,    stream_));
+        if (q.k_pooled_q.ptr) HIP_CHECK(hipMemsetAsync(q.k_pooled_q.ptr, 0, q.k_pooled_q.bytes, stream_));
+        if (q.k_pooled_d.ptr) HIP_CHECK(hipMemsetAsync(q.k_pooled_d.ptr, 0, q.k_pooled_d.bytes, stream_));
     }
     HIP_CHECK(hipStreamSynchronize(stream_));
     pos_ = ctx_len;
@@ -843,7 +852,7 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
             launch_qsa_indexer_update_and_select(
                 d_idx_k_.as<float>(), d_idx_q_.as<float>(),
                 L.idx_k_norm.as<float>(), L.idx_q_norm.as<float>(),
-                qc.k_raw_ring.as<uint16_t>(), qc.k_pooled.as<uint16_t>(),
+                qc.k_raw_ring.as<uint16_t>(), qc.k_pooled_q.as<int8_t>(), qc.k_pooled_d.as<uint16_t>(),
                 d_idx_scores_.as<float>(), d_idx_sel_.as<int32_t>(),
                 pos0, T, top_k_blocks, cfg.rope_freq_base, cfg.rms_norm_eps, stream_,
                 d_pos0, d_pos0 ? opts_.max_ctx : 0);
@@ -854,7 +863,7 @@ void Qwen4Engine::run_layer_pre_router(int il, int pos0, int T, const int32_t * 
                     d_idx_k_.as<float>() + (size_t)sub * 128,
                     d_idx_q_.as<float>() + (size_t)sub * 512,
                     L.idx_k_norm.as<float>(), L.idx_q_norm.as<float>(),
-                    qc.k_raw_ring.as<uint16_t>(), qc.k_pooled.as<uint16_t>(),
+                    qc.k_raw_ring.as<uint16_t>(), qc.k_pooled_q.as<int8_t>(), qc.k_pooled_d.as<uint16_t>(),
                     d_idx_scores_.as<float>(),
                     d_idx_sel_.as<int32_t>() + (size_t)sub * top_k_blocks,
                     pos0 + sub, st, top_k_blocks, cfg.rope_freq_base, cfg.rms_norm_eps, stream_,

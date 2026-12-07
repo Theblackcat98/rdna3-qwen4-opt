@@ -207,12 +207,14 @@ void launch_qsa_qkv_prep_store(
     int pos0, int T, int max_ctx, float rope_base, float eps, hipStream_t stream,
     const int32_t * d_pos0 = nullptr);
 
-// QSA Step 2: Lightning Indexer (block-4 k-pool + top-512 block selection)
+// QSA Step 2: Lightning Indexer (block-4 INT8 k-pool + sdot4 T-batched scoring + top-512 radix selection)
+//   k_pooled_q: [max_ctx/4, 128] int8_t (128-byte aligned, 8 MiB/layer @ 256K)
+//   k_pooled_d: [max_ctx/4]      uint16_t FP16 scales (128 KiB/layer @ 256K -> saves 87 MiB VRAM!)
 //   If d_pos0 != nullptr, reads pos0 from GPU memory & uses static max_ctx grid (hipGraph-capturable!).
 void launch_qsa_indexer_update_and_select(
     const float * k_raw_in, const float * q_in,
     const float * k_norm_w, const float * q_norm_w,
-    uint16_t * k_raw_ring, uint16_t * k_pooled,
+    uint16_t * k_raw_ring, int8_t * k_pooled_q, uint16_t * k_pooled_d,
     float * scores_buf, int32_t * sel_blocks,
     int pos0, int T, int top_k_blocks, float rope_base, float eps, hipStream_t stream,
     const int32_t * d_pos0 = nullptr, int max_ctx_for_graph = 0);
