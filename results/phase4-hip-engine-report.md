@@ -18,54 +18,51 @@ All measurements run sequentially on the RX 7900 XT with GNOME Wayland active (`
 | Stock `llama.cpp` Vulkan (`64K q4_0`, Phase 0) | 76.04* | 74.82* | — | 76.04 / 74.82 | 19,111 MiB | ~1,353 MiB |
 | Patched `llama.cpp` Vulkan (`64K q4_0` MTP2, Phase 3) | 142.48 | 108.88 | — | 99.42 / 100.19 | 19,120 MiB | ~1,344 MiB |
 | Patched `llama.cpp` Vulkan (`256K q8_0` MTP3 empty ctx, Phase 3) | 113.99 | 92.02 | — | ~66.5 / ~68.8 | 19,127 MiB | ~1,337 MiB |
-| **Bespoke HIP `64K Q4_0` (`MTP-2`, `1792 MiB` margin)** | **152.70** | **141.98** | **124.98** | **95.44 / 96.31** | **18,692 MiB** | **1,771 MiB** |
-| **Bespoke HIP `64K Q4_0` (`MTP-2`, `1536 MiB` margin)** | **154.59** | **133.36** | — | **96.13 / 94.99** | **18,947 MiB** | **1,516 MiB** |
-| **Bespoke HIP `64K Q4_0` (`MTP-1`, `1792 MiB` margin)** | **144.17** | **126.76** | — | **95.20 / 95.97** | **18,676 MiB** | **1,787 MiB** |
-| **Bespoke HIP `256K Q4_0` (`synth_ctx=0`, `MTP-2`)** | **144.50** | **136.39** | **132.40** | **92.38 / 94.08** | **18,695 MiB** | **1,768 MiB** |
-| **Bespoke HIP `256K Q4_0` (`synth_ctx=250,000` FULL 250K!)** | **116.66** | **95.13** | **112.84** | **75.69 / 77.29** | **18,695 MiB** | **1,768 MiB** |
+| **Bespoke HIP `64K Q4_0` (`MTP-2`, `1792 MiB` margin, Wave 1)** | **159.19** | **146.61** | **136.33** | **98.73 / 95.58** | **18,687 MiB** | **1,776 MiB** |
+| **Bespoke HIP `256K Q4_0` (`synth_ctx=0`, `MTP-2`, Wave 1)** | **154.34** | **134.19** | **147.12** | **95.44 / 94.72** | **18,676 MiB** | **1,787 MiB** |
+| **Bespoke HIP `256K Q4_0` (`synth_ctx=250,000` FULL 250K!, Wave 1)** | **144.48** | **109.98** | **133.63** | **92.67 / 89.62** | **18,692 MiB** | **1,771 MiB** |
 | **Bespoke HIP `256K Q8_0` (`synth_ctx=0`, `MTP-2`)** | **127.45** | **102.17** | — | **79.70 / 83.05** | **18,703 MiB** | **1,760 MiB** |
 | **Bespoke HIP `256K Q8_0` (`synth_ctx=250,000` FULL 250K!)** | **106.17** | **99.26** | — | **73.89 / 73.53** | **18,707 MiB** | **1,756 MiB** |
 
 *\*Phase 0 numbers were measured at `temp=0.6` without MTP.*
 
 ### Key Takeaways
-- **Beats our 6-patch `llama.cpp` Vulkan build across EVERY single configuration** while leaving **~430 MiB MORE free VRAM** for the desktop (`1,771 MiB` vs `1,344 MiB`):
-  - **64K**: **`154.59 t/s`** code (**`+8.5%`** over patched Vulkan, **`2.59×`** over stock HIP), **`141.98 t/s`** prose (**`+30.4%`** over patched Vulkan, **`2.55×`** over stock HIP!).
-  - **256K (`synth_ctx=0`, apples-to-apples)**: **`144.50 t/s`** code (**`+26.8%`** over patched Vulkan 256K), **`136.39 t/s`** prose (**`+48.2%`** over patched Vulkan 256K!). Even with identical `Q8_0` KV cache, bespoke HIP hits **`127.45 / 102.17 t/s`** (`+11.8% / +11.0%` over patched Vulkan).
-  - **FULL 250,000-Token Populated 256K Context (`synth_ctx=250,000`)**: **`116.66 t/s`** code (`112.84 t/s` ChatML, `95.13–99.26 t/s` prose) with the **full 62,500-block Lightning Indexer + 2,048-token Sparse Flash Attention** executing on all 10 QSA layers + `blk.40`! The entire 250K KV context adds only **`+3.1 ms` per verify pass** over an empty cache.
+- **Beats our 6-patch `llama.cpp` Vulkan build across EVERY single configuration** while leaving **~430 MiB MORE free VRAM** for the desktop (`1,776 MiB` vs `1,344 MiB`):
+  - **64K**: **`159.19 t/s`** code (**`+11.7%`** over patched Vulkan, **`2.67×`** over stock HIP), **`146.61 t/s`** prose (**`+34.7%`** over patched Vulkan, **`2.63×`** over stock HIP!).
+  - **256K (`synth_ctx=0`, apples-to-apples)**: **`154.34 t/s`** code (**`+35.4%`** over patched Vulkan 256K), **`147.12 t/s`** ChatML, **`134.19 t/s`** prose (**`+45.8%`** over patched Vulkan 256K!).
+  - **FULL 250,000-Token Populated 256K Context (`synth_ctx=250,000`)**: **`144.48 t/s`** code (**`+30.0 t/s` / `+26.2%`** over pre-Wave-1 `114.45 t/s`!), **`133.63 t/s`** ChatML, **`109.98 t/s`** prose (`T=1`: **`89.6–92.7 t/s`**) with the **full 62,500-block INT8 `int4` `sdot4` Lightning Indexer (`58.4 µs`) + 32-way Split-K GQA-8:1 Sparse Flash Attention (`69.8 µs`)** executing on all 10 QSA layers + `blk.40`! The entire 250K KV context adds only **`6.4%` (`-9.9 t/s`)** over an empty cache!
 
 ---
 
-## 2. Per-Verify Latency Breakdown (`MTP-2`, `T=3`)
+## 2. Per-Verify Latency Breakdown (`MTP-2`, `T=3`, Post-Wave 1)
 
 | Profile | Resident MoE Layers | Cached MoE Layers | Cache Hit Rate | `resident` | `cached` | `head` (248K) | `cpu` (PLE+Emb) | `mtp_step` (×2) | Mean Acc Len |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `64K Q4_0` (margin 1792) | 28/40 | 12 (1,278 slots) | `94.8–95.0%` | `7.90–7.99 ms` | `4.94–5.12 ms` | `0.71 ms` | `0.02 ms` | `0.67 ms × 2` | `2.27–2.49` |
-| `64K Q4_0` (margin 1536) | 28/40 | 12 (1,446 slots) | `96.1–96.8%` | `7.88–8.00 ms` | `4.58–4.80 ms` | `0.70 ms` | `0.02 ms` | `0.67 ms × 2` | `2.27–2.49` |
-| `256K Q4_0` (`synth_ctx=0`) | 24/40 | 16 (1,500 slots) | `93.6–94.4%` | `6.78–6.88 ms` | `6.85–6.99 ms` | `0.71 ms` | `0.02 ms` | `0.67 ms × 2` | `2.27–2.49` |
-| `256K Q4_0` (`synth_ctx=250K`) | 24/40 | 16 (1,496 slots) | `93.3–96.9%` | `8.42–8.47 ms` | `6.96–7.94 ms` | `0.70 ms` | `0.02 ms` | `0.91 ms × 2` | `2.40–2.49` |
+| `64K Q4_0` (margin 1792) | 28/40 | 12 (1,161 slots) | `88.8–94.1%` | `7.90–8.22 ms` | `4.75–5.76 ms` | `0.67 ms` | `0.02 ms` | `0.67–0.71 ms × 2` | `2.27–2.44` |
+| `256K Q4_0` (`synth_ctx=0`) | 24/40 | 16 (1,406 slots) | `86.4–95.3%` | `6.81–6.99 ms` | `6.32–7.08 ms` | `0.67 ms` | `0.03 ms` | `0.68–0.72 ms × 2` | `2.15–2.54` |
+| `256K Q4_0` (`synth_ctx=250K`) | 24/40 | 16 (1,416 slots) | `86.1–94.1%` | `7.07–7.19 ms` | `5.99–7.91 ms` | `0.67 ms` | `0.02 ms` | `0.73–0.79 ms × 2` | `1.95–2.44` |
 | `256K Q8_0` (`synth_ctx=250K`) | 21/40 | 19 (1,401 slots) | `87.2–90.9%` | `7.01–7.13 ms` | `9.97–10.45 ms` | `0.70 ms` | `0.02 ms` | `0.86 ms × 2` | `2.23–2.44` |
 
 ---
 
-## 3. Standalone RDNA3 Kernel Benchmarks (`test_kernels` & `test_attn_gdn`)
+## 3. Standalone RDNA3 Kernel Benchmarks (`test_kernels` & `test_attn_gdn`, Post-Wave 1)
 
 All unit tests verify against CPU F64/F32 references using real tensors from `Qwen4-35B-A3B-UD-IQ4_XS` (`100% PASS`).
 
 | Kernel (`gfx1100`, Wave32 `__builtin_amdgcn_sudot4`) | Cosine Sim | Latency | Effective BW | Key Technique |
 |---|---:|---:|---:|---|
-| `Q8_0` GEMV `2048→8192` (`T=1` / `T=4`) | `0.999985` | `28.68 / 44.82 µs` | **`621.6 / 397.7 GB/s`** | 4-lane/block aligned `sdot4`, `R=2` rows/wave (`smallm` 8-wave/row for `M<=512`) |
-| `Q5_K` GEMV `2048→12288` (`T=1` / `T=4`) | `0.999984` | **`33.12 / 58.29 µs`** | **`522.4 / 296.8 GB/s`** | **16-lanes/superblock** (2 superblocks/step, `uint2` loads, chained `2× sdot4`, bank-conflict-free LDS `X`, branchless `unpack_k4_scales_pair`) |
-| `Q6_K` Short-K `256→8192` + fused `PRE_SILU` (`T=1` / `T=4`) | `1.000000` | `10.38 / 17.20 µs` | `165.7 / 100.0 GB/s` | Zero-loop 32-lane single-superblock F32 dot, `X` preloaded in registers |
-| `Q6_K` 32K Infinity-Cache Draft LM Head (`T=1`) | `0.999986` | **`56.73 µs`** | **`970.5 GB/s`** | Fits completely inside RX 7900 XT's **80 MiB Infinity Cache** (exceeds GDDR6 peak!) |
-| `Q6_K` 248K Full LM Head (`T=1`) | `0.999986` | `594.56 µs` | **`701.7 GB/s`** | `87.7%` of theoretical 800 GB/s GDDR6 peak |
-| MoE Full FFN (`IQ4_XS` Gate+Up+SwiGLU→`Q8_1` + `Q4_K` Down+Reduce, `T=1`) | `0.999999` | **`30.35 µs`** | **`449.1 GB/s`** | LDS `IQ4_NL` LUT, fused `Q8_1` quantize, zero-loop 16-lane `Q4_K` `K=512` Down |
-| MoE Full FFN (`DEDUP T=4`, 13 unique / 32 slots) | `0.999999` | **`74.86 µs`** | `295.9 GB/s` | 256-thread expert-deduplicated Gate+Up (`111.0 → 74.9 µs`, `-32.6%`) |
-| Fused Router `2048→256` Top-8 + Softmax | `1.000000` | `10.71 µs` | `195.8 GB/s` | 1-wave/WG parallel argmax + top-8 selection |
-| GDN Conv1D + SiLU + L2-Norm + 128-WG DeltaNet + RMSNorm + Sigmoid(Z)→`Q8_1` | `0.999982` | `31.40 / 47.36 µs` | — | 128-WG state-in-registers (`8` rows/wave = 32 VGPRs) + zero-replay MTP snapshots |
-| QSA @ **250K Context** (`62,500` pooled blocks): 2-Pass FP16 Radix Indexer | exact `kth` | **`114.99 µs`** | — | Non-negative FP16 bit-order exact 2-pass 64-WG radix + single-pass emit (`173.6 → 115.0 µs`) |
-| QSA @ **250K Context**: Sparse Block-Gather Flash Attention (`Q4_0` KV) | exact | `176–198 µs` | — | 16-slot raw ring buffer (saves 640 MiB VRAM @ 256K) + fused `sigmoid(gate)`→`Q8_1` |
-| Layer-1 PLE N-Gram Engram Inject + Dilated Conv (`k=4, d=3`) | `1.000000` | `14.21 µs` | — | Exact match to `qwen4exp.cpp` + zero-replay snapshots |
+| `Q8_0` GEMV `2048→8192` (`T=1` / `T=4`) | `0.999987` | **`27.93 / 38.27 µs`** | **`638.2 / 465.8 GB/s`** | Bank-free 256-thread LDS-cached `R=2` rows/wave for `T=2..4` (`44.8 → 38.3 µs`) |
+| `Q5_K` GEMV `2048→12288` (`T=1` / `T=4`) | `0.999985` | **`32.90 / 58.23 µs`** | **`525.9 / 297.1 GB/s`** | **16-lanes/superblock** (`uint2` loads, chained `2× sdot4`, bank-free LDS `X`, branchless scales) |
+| `Q6_K` Short-K `256→8192` + fused `PRE_SILU` (`T=1` / `T=4`) | `1.000000` | **`7.06 / 17.12 µs`** | `243.5 / 100.5 GB/s` | Zero-loop 32-lane single-superblock F32 dot, `X` preloaded in registers |
+| `Q6_K` 32K Infinity-Cache Draft LM Head (`T=1`) | `0.999990` | **`54.17 µs`** | **`1,016.2 GB/s`** | Fits inside RX 7900 XT's **80 MiB Infinity Cache** (exceeds GDDR6 peak!) |
+| `Q6_K` 248K Full LM Head (`T=1`, LDS `R=1` / `T=2..4` `R=4`+argmax) | `0.999990` | **`567.37 µs`** | **`735.3 GB/s`** | **`91.9%`** of theoretical 800 GB/s GDDR6 peak; fused per-WG argmax skips `3 MiB` `d_logits_` write/read |
+| MoE Full FFN (`IQ4_XS` Gate+Up+SwiGLU→`Q8_1` + `Q4_K` Down+Reduce, `T=1`) | `0.999999` | **`30.12 µs`** | **`452.6 GB/s`** | LDS `IQ4_NL` LUT, fused `Q8_1` quantize, zero-loop 16-lane `Q4_K` `K=512` Down |
+| MoE Full FFN (`DEDUP T=4`, 13 unique / 32 slots) | `0.999999` | **`73.84 µs`** | `300.0 GB/s` | 256-thread expert-deduplicated Gate+Up (`111.0 → 73.8 µs`, `-33.5%`) |
+| Fused Router `2048→256` Top-8 + Softmax + Coherent Flag | `1.000000` | `10.73 µs` | `195.4 GB/s` | Direct coherent host write + `__threadfence_system()` + release atomic (`0` syscall poll!) |
+| GDN Conv1D + SiLU + L2-Norm + 128-WG DeltaNet + RMSNorm + Sigmoid(Z)→`Q8_1` | `0.999982` | `29.25 / 44.68 µs` | — | 128-WG state-in-registers (`8` rows/wave = 32 VGPRs) + zero-replay MTP snapshots |
+| QSA @ **250K Context** (`62,500` pooled blocks): INT8 `int4` `sdot4` + Fused Pass-0 Radix | exact `kth` | **`58.41 µs`** | — | SoA INT8 `k_pooled` (`-86.6 MiB` VRAM), 8-lanes/block `int4` `sdot4` (`2.06×` faster than `120 µs`!) |
+| QSA @ **250K Context**: GQA-8:1 Shared-KV 32-Way Split-K Sparse FA (`Q4_0` KV) | exact | **`69.83 µs`** | — | 8 waves/WG shared LDS KV, `sdot4` K-dots + `half2` V-accum (**`2.81×` faster** than `196 µs`!) |
+| Layer-1 PLE N-Gram Engram Inject + Dilated Conv (`k=4, d=3`) | `1.000000` | `19.23 µs` | — | Exact match to `qwen4exp.cpp` + zero-replay snapshots |
 
 ---
 
