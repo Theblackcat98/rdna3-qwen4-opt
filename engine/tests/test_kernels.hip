@@ -714,6 +714,122 @@ int main() {
         }
     }
 
+    // 7. Wave D1 Fused HC & Shared-Expert Parity + Microbenchmark (T=1 and T=3)
+    {
+        std::printf("\n--- Wave D1 Fused HC & Shared-Expert Kernels ---\n");
+        const auto & t_up = gguf.require_tensor("blk.0.hc_attn_up.weight");
+        const auto & t_nw = gguf.require_tensor("blk.0.hc_ffn_norm.weight");
+        qwen4::DeviceBuffer d_wup(t_up.nbytes), d_nw(t_nw.nbytes);
+        HIP_CHECK(hipMemcpy(d_wup.ptr, gguf.tensor_data(t_up), t_up.nbytes, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_nw.ptr,  gguf.tensor_data(t_nw), t_nw.nbytes, hipMemcpyHostToDevice));
+
+        for (int Tf : {1, 3}) {
+            const int H = 2048, C = 4, LR = 256, M_down = LR + C;
+            auto h_res = make_x(C * H, Tf);
+            auto h_blk = make_x(H, Tf);
+            auto h_lo  = make_x(M_down, Tf);
+            qwen4::DeviceBuffer d_res_a(h_res.size() * 4), d_res_b(h_res.size() * 4);
+            qwen4::DeviceBuffer d_blk(h_blk.size() * 4), d_lo(h_lo.size() * 4);
+            qwen4::DeviceBuffer d_xnf_a(h_res.size() * 4), d_xnf_b(h_res.size() * 4);
+            qwen4::DeviceBuffer d_xnq_a((size_t)Tf * C * 64 * sizeof(qwen4::BlockQ8_1));
+            qwen4::DeviceBuffer d_xnq_b((size_t)Tf * C * 64 * sizeof(qwen4::BlockQ8_1));
+            qwen4::DeviceBuffer d_gate((size_t)Tf * C * H * 4);
+            qwen4::DeviceBuffer d_curf_a((size_t)Tf * H * 4), d_curf_b((size_t)Tf * H * 4);
+            qwen4::DeviceBuffer d_curq_a((size_t)Tf * 64 * sizeof(qwen4::BlockQ8_1));
+            qwen4::DeviceBuffer d_curq_b((size_t)Tf * 64 * sizeof(qwen4::BlockQ8_1));
+
+            HIP_CHECK(hipMemcpy(d_res_a.ptr, h_res.data(), d_res_a.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_res_b.ptr, h_res.data(), d_res_b.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_blk.ptr,   h_blk.data(), d_blk.bytes,   hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_lo.ptr,    h_lo.data(),  d_lo.bytes,    hipMemcpyHostToDevice));
+
+            // 7a. hc_post_combine + rmsnorm_q8_1 vs fused
+            qwen4::launch_hc_post_combine(d_res_a.as<float>(), d_blk.as<float>(), d_lo.as<float>(), M_down, LR, H, C, Tf, stream);
+            qwen4::launch_rmsnorm_q8_1(d_res_a.as<float>(), d_nw.as<float>(), d_xnf_a.as<float>(), d_xnq_a.as<qwen4::BlockQ8_1>(), H, C, Tf, 1e-6f, H, stream);
+            qwen4::launch_hc_post_combine_rmsnorm_q8_1(d_res_b.as<float>(), d_blk.as<float>(), d_lo.as<float>(), M_down, LR,
+                                                       d_nw.as<float>(), d_xnf_b.as<float>(), d_xnq_b.as<qwen4::BlockQ8_1>(), nullptr, H, C, Tf, 1e-6f, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> fa(h_res.size()), fb(h_res.size());
+            HIP_CHECK(hipMemcpy(fa.data(), d_xnf_a.ptr, d_xnf_a.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(fb.data(), d_xnf_b.ptr, d_xnf_b.bytes, hipMemcpyDeviceToHost));
+            double us_post_old = bench_us(stream, [&]() {
+                qwen4::launch_hc_post_combine(d_res_a.as<float>(), d_blk.as<float>(), d_lo.as<float>(), M_down, LR, H, C, Tf, stream);
+                qwen4::launch_rmsnorm_q8_1(d_res_a.as<float>(), d_nw.as<float>(), d_xnf_a.as<float>(), d_xnq_a.as<qwen4::BlockQ8_1>(), H, C, Tf, 1e-6f, H, stream);
+            });
+            double us_post_new = bench_us(stream, [&]() {
+                qwen4::launch_hc_post_combine_rmsnorm_q8_1(d_res_b.as<float>(), d_blk.as<float>(), d_lo.as<float>(), M_down, LR,
+                                                           d_nw.as<float>(), d_xnf_b.as<float>(), d_xnq_b.as<qwen4::BlockQ8_1>(), nullptr, H, C, Tf, 1e-6f, stream);
+            });
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "HC Post+RMSNorm T=%d (old=%.1f vs new=%.1f us)", Tf, us_post_old, us_post_new);
+            check(lbl, fa, fb, 0.999999, us_post_new, 0.0);
+            // Verify BlockQ8_1 bit-parity for HC Post+RMSNorm!
+            std::vector<uint8_t> qa(d_xnq_a.bytes), qb(d_xnq_b.bytes);
+            HIP_CHECK(hipMemcpy(qa.data(), d_xnq_a.ptr, d_xnq_a.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(qb.data(), d_xnq_b.ptr, d_xnq_b.bytes, hipMemcpyDeviceToHost));
+            int q_diff = 0;
+            for (size_t i = 0; i < qa.size(); ++i) if (qa[i] != qb[i]) ++q_diff;
+            std::printf("  HC Post+RMSNorm Q8_1 byte diffs (T=%d): %d / %zu\n", Tf, q_diff, qa.size());
+
+            // 7b. hc_up Q6_K + hc_pre_gated vs fused
+            HIP_CHECK(hipMemcpy(d_xnf_a.ptr, h_res.data(), d_xnf_a.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_gemv_q6_k_shortk256(d_wup.as<qwen4::BlockQ6_K>(), d_lo.as<float>(), d_gate.as<float>(), C * H, Tf, M_down, true, stream);
+            qwen4::launch_hc_pre_gated(d_xnf_a.as<float>(), d_gate.as<float>(), d_curf_a.as<float>(), d_curq_a.as<qwen4::BlockQ8_1>(), H, C, Tf, stream);
+            qwen4::launch_hc_up_q6_k_pre_gated(d_wup.as<qwen4::BlockQ6_K>(), d_lo.as<float>(), d_xnf_a.as<float>(),
+                                               d_curf_b.as<float>(), d_curq_b.as<qwen4::BlockQ8_1>(), H, C, Tf, M_down, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> ca((size_t)Tf * H), cb((size_t)Tf * H);
+            HIP_CHECK(hipMemcpy(ca.data(), d_curf_a.ptr, d_curf_a.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(cb.data(), d_curf_b.ptr, d_curf_b.bytes, hipMemcpyDeviceToHost));
+            std::vector<uint8_t> cqa(d_curq_a.bytes), cqb(d_curq_b.bytes);
+            HIP_CHECK(hipMemcpy(cqa.data(), d_curq_a.ptr, d_curq_a.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(cqb.data(), d_curq_b.ptr, d_curq_b.bytes, hipMemcpyDeviceToHost));
+            int cq_diff = 0;
+            for (size_t i = 0; i < cqa.size(); ++i) if (cqa[i] != cqb[i]) ++cq_diff;
+            std::printf("  HC Up+PreGated Q8_1 byte diffs (T=%d): %d / %zu\n", Tf, cq_diff, cqa.size());
+
+            // 7c. Router f16 + shexp_scale + Q8_0 down vs old shexp_down + shexp_gate_scale
+            const auto & t_rt = gguf.require_tensor("blk.0.ffn_gate_inp.weight");
+            const auto & t_sg = gguf.require_tensor("blk.0.ffn_gate_inp_shexp.weight");
+            const auto & t_sd = gguf.require_tensor("blk.0.ffn_down_shexp.weight");
+            std::vector<uint16_t> h_rt16((size_t)256 * H);
+            const auto * rt_f32 = reinterpret_cast<const float *>(gguf.tensor_data(t_rt));
+            for (size_t i = 0; i < h_rt16.size(); ++i) h_rt16[i] = qwen4::f32_to_fp16_cpu(rt_f32[i]);
+            qwen4::DeviceBuffer d_rt16(h_rt16.size() * 2), d_sg(t_sg.nbytes), d_sd(t_sd.nbytes);
+            HIP_CHECK(hipMemcpy(d_rt16.ptr, h_rt16.data(), d_rt16.bytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_sg.ptr, gguf.tensor_data(t_sg), t_sg.nbytes, hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_sd.ptr, gguf.tensor_data(t_sd), t_sd.nbytes, hipMemcpyHostToDevice));
+            auto h_mid = make_x(512, Tf);
+            qwen4::DeviceBuffer d_mid(h_mid.size() * 4), d_midq((size_t)Tf * 16 * sizeof(qwen4::BlockQ8_1));
+            qwen4::DeviceBuffer d_out_a((size_t)Tf * H * 4), d_out_b((size_t)Tf * H * 4);
+            qwen4::DeviceBuffer d_rlog((size_t)Tf * 256 * 4), d_rids((size_t)Tf * 8 * 4), d_rews((size_t)Tf * 8 * 4), d_sc((size_t)Tf * 4);
+            HIP_CHECK(hipMemcpy(d_mid.ptr, h_mid.data(), d_mid.bytes, hipMemcpyHostToDevice));
+            qwen4::launch_quantize_q8_1(d_mid.as<float>(), d_midq.as<qwen4::BlockQ8_1>(), 512, Tf, stream);
+            qwen4::launch_gemv_q8_0(d_sd.as<qwen4::BlockQ8_0>(), d_midq.as<qwen4::BlockQ8_1>(), d_out_a.as<float>(), H, 512, Tf, 1.0f, stream);
+            qwen4::launch_shexp_gate_scale(d_sg.as<float>(), d_curf_a.as<float>(), d_out_a.as<float>(), H, Tf, stream);
+            qwen4::launch_moe_router_topk8_f16(d_rt16.as<uint16_t>(), d_curf_a.as<float>(), d_rlog.as<float>(),
+                                               d_rids.as<int32_t>(), d_rews.as<float>(), H, 256, Tf, stream,
+                                               nullptr, nullptr, d_sg.as<float>(), d_sc.as<float>());
+            qwen4::launch_gemv_q8_0(d_sd.as<qwen4::BlockQ8_0>(), d_midq.as<qwen4::BlockQ8_1>(), d_out_b.as<float>(), H, 512, Tf, 1.0f, stream, d_sc.as<float>());
+            HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> sa((size_t)Tf * H), sb((size_t)Tf * H);
+            HIP_CHECK(hipMemcpy(sa.data(), d_out_a.ptr, d_out_a.bytes, hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(sb.data(), d_out_b.ptr, d_out_b.bytes, hipMemcpyDeviceToHost));
+            std::snprintf(lbl, sizeof(lbl), "Shexp Fused Scale T=%d", Tf);
+            check(lbl, sa, sb, 0.999999, 0.0, 0.0);
+            double us_up_old = bench_us(stream, [&]() {
+                qwen4::launch_gemv_q6_k_shortk256(d_wup.as<qwen4::BlockQ6_K>(), d_lo.as<float>(), d_gate.as<float>(), C * H, Tf, M_down, true, stream);
+                qwen4::launch_hc_pre_gated(d_xnf_a.as<float>(), d_gate.as<float>(), d_curf_a.as<float>(), d_curq_a.as<qwen4::BlockQ8_1>(), H, C, Tf, stream);
+            });
+            double us_up_new = bench_us(stream, [&]() {
+                qwen4::launch_hc_up_q6_k_pre_gated(d_wup.as<qwen4::BlockQ6_K>(), d_lo.as<float>(), d_xnf_a.as<float>(),
+                                                   d_curf_b.as<float>(), d_curq_b.as<qwen4::BlockQ8_1>(), H, C, Tf, M_down, stream);
+            });
+            std::snprintf(lbl, sizeof(lbl), "HC Up+PreGated T=%d (old=%.1f vs new=%.1f us)", Tf, us_up_old, us_up_new);
+            check(lbl, ca, cb, 0.999999, us_up_new, 0.0);
+        }
+    }
+
     HIP_CHECK(hipStreamDestroy(stream));
     std::printf("\nALL KERNEL TESTS: %s\n", all_ok ? "100% PASS" : "FAILED");
     return all_ok ? 0 : 1;

@@ -41,6 +41,20 @@ void launch_hc_post_combine(
     float * res_hc, const float * block_out, const float * lo_inject,
     int lo_stride, int inject_off, int H, int C, int T, hipStream_t stream);
 
+// Fused HC Post-Combine + optional h_nextn_copy + Next RMSNorm->Q8_1 (eliminates 79 launches & global res_hc reloads!)
+void launch_hc_post_combine_rmsnorm_q8_1(
+    float * res_hc, const float * block_out, const float * lo_inject,
+    int lo_stride, int inject_off,
+    const float * next_w_norm, float * out_xn_f32, BlockQ8_1 * out_xn_q8,
+    float * h_nextn_copy,
+    int H, int C, int T, float eps, hipStream_t stream);
+
+// Fused Q6_K Short-K256 (+SiLU) HC-Up + HC-Pre-Gated -> (x_out_f32, x_out_q8) (eliminates 80 launches & ptr_hc_gate!)
+void launch_hc_up_q6_k_pre_gated(
+    const BlockQ6_K * W_up, const float * lo_inject, const float * xn_f32,
+    float * x_out_f32, BlockQ8_1 * x_out_q8,
+    int H, int C, int T, int lo_stride, hipStream_t stream);
+
 // Shared-expert sigmoid gate: shexp_out[t, :] *= sigmoid(dot(w_gate_inp, x[t]))
 void launch_shexp_gate_scale(
     const float * w_gate_inp, const float * x, float * shexp_out,
@@ -68,7 +82,8 @@ void launch_moe_router_topk8_f16(
     const uint16_t * w_router_f16, const float * x,
     float * logits_scratch, int32_t * out_ids, float * out_weights,
     int K, int n_expert, int T, hipStream_t stream,
-    int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr);
+    int32_t * host_out_ids = nullptr, uint32_t * host_ready_flag = nullptr,
+    const float * w_shexp_gate = nullptr, float * out_shexp_scale = nullptr);
 
 // ============================================================================
 // RDNA3 Wave32 v_dot4_i32_i8 Quantized GEMV (T = 1..4 batched in registers)
@@ -77,7 +92,8 @@ void launch_moe_router_topk8_f16(
 // Dense GEMV: y[T, M] = scale * (W[M, K] * x_q8[T, K/32])
 void launch_gemv_q8_0(
     const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
-    int M, int K, int T, float scale_const, hipStream_t stream);
+    int M, int K, int T, float scale_const, hipStream_t stream,
+    const float * scale_per_tok = nullptr);
 
 void launch_gemv_q5_k(
     const BlockQ5_K * W, const BlockQ8_1 * x, float * y,

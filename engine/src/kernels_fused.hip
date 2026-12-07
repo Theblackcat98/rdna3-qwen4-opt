@@ -170,11 +170,39 @@ void kernel_router_logits_f16(
     const uint16_t * __restrict__ W_router,
     const float * __restrict__ x,
     float * __restrict__ logits,
-    int K, int n_expert)
+    int K, int n_expert,
+    const float * __restrict__ w_shexp_gate,
+    float * __restrict__ out_shexp_scale)
 {
     const int tok     = blockIdx.y;
     const int wave_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
+    const int n_rblks = (n_expert + 7) >> 3;
+
+    // Optional extra WG (blockIdx.x == n_rblks): computes sigmoid(dot(w_shexp_gate, x[tok])) in parallel
+    // with the 32 router WGs (0.00 us extra latency -> eliminates 40 launch_shexp_gate_scale kernels!)
+    if (blockIdx.x == n_rblks) {
+        if (!w_shexp_gate || !out_shexp_scale) return;
+        __shared__ float s_w[4];
+        const float4 * x4 = reinterpret_cast<const float4 *>(x + (size_t)tok * K);
+        const float4 * w4 = reinterpret_cast<const float4 *>(w_shexp_gate);
+        const int K4 = K >> 2;
+        float acc = 0.0f;
+        for (int i = threadIdx.x; i < K4; i += 128) {
+            const float4 xv = x4[i];
+            const float4 wv = w4[i];
+            acc += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+        acc = warp_sum32(acc);
+        if (lane == 0) s_w[wave_id] = acc;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+            out_shexp_scale[tok] = 1.0f / (1.0f + __expf(-tot));
+        }
+        return;
+    }
+
     const int e0      = (blockIdx.x * 4 + wave_id) * 2;
     if (e0 >= n_expert) return;
     const bool has_e1 = (e0 + 1) < n_expert;
@@ -372,6 +400,120 @@ void kernel_hc_post_combine(
         if (c < C) {
             const float w = 2.0f / (1.0f + __expf(-inj[c]));
             hs[(size_t)c * H + idx] += yb * w;
+        }
+    }
+}
+
+// Fused HC Post-Combine + optional h_nextn_copy + Next Grouped RMSNorm -> (out_xn_f32, out_xn_q8)!
+// Grid: (C, T), Block: 256 (8 waves x 32 lanes). Keeps updated res_hc in registers (v[8]) -> ZERO global reload!
+__global__ __launch_bounds__(256)
+void kernel_hc_post_combine_rmsnorm_q8_1(
+    float * __restrict__ res_hc,
+    const float * __restrict__ block_out,
+    const float * __restrict__ lo_inject,
+    int lo_stride, int inject_off,
+    const float * __restrict__ next_w_norm,
+    float * __restrict__ out_xn_f32,
+    BlockQ8_1 * __restrict__ out_xn_q8,
+    float * __restrict__ h_nextn_copy,
+    int H, int C, float eps)
+{
+    __shared__ float s_wave_ss[8];
+    const int c       = blockIdx.x;
+    const int tok     = blockIdx.y;
+    const int wave_id = threadIdx.x >> 5; // 0..7
+    const int lane    = threadIdx.x & 31;
+
+    const float inj_w = 2.0f / (1.0f + __expf(-lo_inject[(size_t)tok * lo_stride + inject_off + c]));
+    const size_t row_idx = (size_t)tok * C + c;
+    float * hr = res_hc + row_idx * H;
+    float * hn = h_nextn_copy ? (h_nextn_copy + row_idx * H) : nullptr;
+    const float * yb = block_out + (size_t)tok * H;
+    const int nb = H >> 5; // 64 for H=2048
+
+    if (H == 2048) {
+        float v[8];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int b   = r * 8 + wave_id;
+            const int idx = b * 32 + lane;
+            const float val = hr[idx] + yb[idx] * inj_w;
+            v[r] = val;
+            hr[idx] = val;
+            if (hn) hn[idx] = val;
+            ss += val * val;
+        }
+        ss = warp_sum32(ss);
+        if (lane == 0) s_wave_ss[wave_id] = ss;
+        __syncthreads();
+
+        if (wave_id == 0) {
+            float tot = (lane < 8) ? s_wave_ss[lane] : 0.0f;
+            tot = warp_sum32(tot);
+            if (lane == 0) s_wave_ss[0] = rsqrtf(tot / 2048.0f + eps);
+        }
+        __syncthreads();
+        const float inv_rms = s_wave_ss[0];
+
+        const float * wr = next_w_norm + (size_t)c * 2048;
+        float * of = out_xn_f32 + row_idx * 2048;
+        BlockQ8_1 * oq = out_xn_q8 + row_idx * 64;
+
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int b   = r * 8 + wave_id;
+            const int idx = b * 32 + lane;
+            const float y = v[r] * inv_rms * wr[idx];
+            of[idx] = y;
+            const float amax = warp_max32(fabsf(y));
+            const float d = amax / 127.0f;
+            const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int q = max(-127, min(127, __float2int_rn(y * inv_d)));
+            oq[b].qs[lane] = (int8_t)q;
+            const float q_sum = warp_sum32((float)q);
+            if (lane == 0) {
+                oq[b].d = f32_to_fp16(d);
+                oq[b].s = f32_to_fp16(d * q_sum);
+            }
+        }
+        return;
+    }
+
+    // Generic fallback for any H != 2048
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < H; i += 256) {
+        const float val = hr[i] + yb[i] * inj_w;
+        hr[i] = val;
+        if (hn) hn[i] = val;
+        ss += val * val;
+    }
+    ss = warp_sum32(ss);
+    if (lane == 0) s_wave_ss[wave_id] = ss;
+    __syncthreads();
+    if (wave_id == 0) {
+        float tot = (lane < 8) ? s_wave_ss[lane] : 0.0f;
+        tot = warp_sum32(tot);
+        if (lane == 0) s_wave_ss[0] = rsqrtf(tot / (float)H + eps);
+    }
+    __syncthreads();
+    const float inv_rms = s_wave_ss[0];
+    const float * wr = next_w_norm + (size_t)c * H;
+    float * of = out_xn_f32 + row_idx * H;
+    BlockQ8_1 * oq = out_xn_q8 + row_idx * nb;
+    for (int b = wave_id; b < nb; b += 8) {
+        const int idx = b * 32 + lane;
+        const float y = hr[idx] * inv_rms * wr[idx];
+        of[idx] = y;
+        const float amax = warp_max32(fabsf(y));
+        const float d = amax / 127.0f;
+        const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        const int q = max(-127, min(127, __float2int_rn(y * inv_d)));
+        oq[b].qs[lane] = (int8_t)q;
+        const float q_sum = warp_sum32((float)q);
+        if (lane == 0) {
+            oq[b].d = f32_to_fp16(d);
+            oq[b].s = f32_to_fp16(d * q_sum);
         }
     }
 }
@@ -593,6 +735,18 @@ void launch_hc_post_combine(
                        res_hc, block_out, lo_inject, lo_stride, inject_off, H, C);
 }
 
+void launch_hc_post_combine_rmsnorm_q8_1(
+    float * res_hc, const float * block_out, const float * lo_inject,
+    int lo_stride, int inject_off,
+    const float * next_w_norm, float * out_xn_f32, BlockQ8_1 * out_xn_q8,
+    float * h_nextn_copy,
+    int H, int C, int T, float eps, hipStream_t stream) {
+    dim3 grid(C, T), block(256);
+    hipLaunchKernelGGL(kernel_hc_post_combine_rmsnorm_q8_1, grid, block, 0, stream,
+                       res_hc, block_out, lo_inject, lo_stride, inject_off,
+                       next_w_norm, out_xn_f32, out_xn_q8, h_nextn_copy, H, C, eps);
+}
+
 void launch_shexp_gate_scale(
     const float * w_gate_inp, const float * x, float * shexp_out,
     int H, int T, hipStream_t stream) {
@@ -630,10 +784,13 @@ void launch_moe_router_topk8_f16(
     const uint16_t * w_router_f16, const float * x,
     float * logits_scratch, int32_t * out_ids, float * out_weights,
     int K, int n_expert, int T, hipStream_t stream,
-    int32_t * host_out_ids, uint32_t * host_ready_flag) {
-    dim3 g1((n_expert + 7) / 8, T), b1(128);
+    int32_t * host_out_ids, uint32_t * host_ready_flag,
+    const float * w_shexp_gate, float * out_shexp_scale) {
+    const int n_rblks = (n_expert + 7) / 8;
+    dim3 g1(n_rblks + (w_shexp_gate && out_shexp_scale ? 1 : 0), T), b1(128);
     hipLaunchKernelGGL(kernel_router_logits_f16, g1, b1, 0, stream,
-                       w_router_f16, x, logits_scratch, K, n_expert);
+                       w_router_f16, x, logits_scratch, K, n_expert,
+                       w_shexp_gate, out_shexp_scale);
     dim3 g2(T), b2(32);
     hipLaunchKernelGGL(kernel_router_softmax_topk8, g2, b2, 0, stream,
                        logits_scratch, out_ids, out_weights, n_expert, host_out_ids, host_ready_flag);

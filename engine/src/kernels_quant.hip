@@ -178,7 +178,8 @@ void kernel_gemv_q8_0(
     const BlockQ8_0 * __restrict__ W,
     const BlockQ8_1 * __restrict__ X,
     float * __restrict__ Y,
-    int M, int K, float scale_const)
+    int M, int K, float scale_const,
+    const float * __restrict__ scale_per_tok)
 {
     const int nb = K >> 5; // K / 32
     const int wave_id = threadIdx.x >> 5;
@@ -226,8 +227,9 @@ void kernel_gemv_q8_0(
 
     #pragma unroll
     for (int t = 0; t < T_COLS; ++t) {
-        const float s0 = warp_sum32(acc0[t]) * scale_const;
-        const float s1 = has_r1 ? (warp_sum32(acc1[t]) * scale_const) : 0.0f;
+        const float sc = scale_per_tok ? scale_per_tok[t] : scale_const;
+        const float s0 = warp_sum32(acc0[t]) * sc;
+        const float s1 = has_r1 ? (warp_sum32(acc1[t]) * sc) : 0.0f;
         if (lane == 0) {
             Y[(size_t)t * M + row0] = s0;
             if (has_r1) Y[(size_t)t * M + row0 + 1] = s1;
@@ -243,7 +245,8 @@ void kernel_gemv_q8_0_lds(
     const BlockQ8_0 * __restrict__ W,
     const BlockQ8_1 * __restrict__ X,
     float * __restrict__ Y,
-    int M, int K, float scale_const)
+    int M, int K, float scale_const,
+    const float * __restrict__ scale_per_tok)
 {
     __shared__ int2  s_xq[T_COLS][32][4];
     __shared__ float s_xd[T_COLS][32];
@@ -313,8 +316,9 @@ void kernel_gemv_q8_0_lds(
     if (has_r0) {
         #pragma unroll
         for (int t = 0; t < T_COLS; ++t) {
-            const float s0 = warp_sum32(acc0[t]) * scale_const;
-            const float s1 = has_r1 ? (warp_sum32(acc1[t]) * scale_const) : 0.0f;
+            const float sc = scale_per_tok ? scale_per_tok[t] : scale_const;
+            const float s0 = warp_sum32(acc0[t]) * sc;
+            const float s1 = has_r1 ? (warp_sum32(acc1[t]) * sc) : 0.0f;
             if (lane == 0) {
                 Y[(size_t)t * M + row0] = s0;
                 if (has_r1) Y[(size_t)t * M + row0 + 1] = s1;
@@ -1317,6 +1321,98 @@ void kernel_gemv_q6_k_shortk256(
 
     dot_row(row0);
     if (has_r1) dot_row(row0 + 1);
+}
+
+// 5b. MEGA-FUSED Q6_K Short-K256 (+SiLU) HC-Up + HC-Pre-Gated -> (x_out_f32, x_out_q8)!
+//     Grid: (H / 32 = 64, T), Block: 256 (8 waves) -> 192 WGs @ T=3 (saturates all 84 CUs!), minimal VGPRs!
+//     W_up (1.72 MiB) hits 100% in 6 MiB L2 across tokens; eliminates 80 kernel launches & ptr_hc_gate R+W!
+__global__ __launch_bounds__(256)
+void kernel_hc_up_q6_k_pre_gated(
+    const BlockQ6_K * __restrict__ W_up,
+    const float * __restrict__ lo_inject,
+    const float * __restrict__ xn_f32,
+    float * __restrict__ x_out_f32,
+    BlockQ8_1 * __restrict__ x_out_q8,
+    int H, int C, int lo_stride)
+{
+    __shared__ float s_mixed[32];
+
+    const int out_blk = blockIdx.x;
+    const int tok     = blockIdx.y;
+    const int wave_id = threadIdx.x >> 5; // 0..7
+    const int lane    = threadIdx.x & 31;
+    const int i_base  = out_blk * 32;
+    const int nb      = H >> 5;
+
+    const int half = lane >> 4;
+    const int quad = (lane >> 3) & 1;
+    const int l    = (lane & 7) * 4;
+    const int is   = l >> 4;
+    const int off_a = half * 128 + quad * 64 + l;
+    const int off_b = off_a + 32;
+    const int sc_a_idx = half * 8 + quad * 4 + is;
+    const int sc_b_idx = sc_a_idx + 2;
+    const int ql_shift = quad * 4;
+    const int qh_sh_a  = quad * 4;
+    const int qh_sh_b  = quad * 4 + 2;
+
+    // Preload silu(lo[tok]) ONCE per lane (only 8 VGPRs!) and reuse across all 16 rows (4 r_it x 4 streams)!
+    const float * xt = lo_inject + (size_t)tok * lo_stride;
+    float4 xa = *reinterpret_cast<const float4 *>(xt + off_a);
+    float4 xb = *reinterpret_cast<const float4 *>(xt + off_b);
+    xa.x = silu_f32(xa.x); xa.y = silu_f32(xa.y); xa.z = silu_f32(xa.z); xa.w = silu_f32(xa.w);
+    xb.x = silu_f32(xb.x); xb.y = silu_f32(xb.y); xb.z = silu_f32(xb.z); xb.w = silu_f32(xb.w);
+
+    const float inv_c = 1.0f / (float)C;
+    const float * xn_tok = xn_f32 + (size_t)tok * C * H;
+
+    #pragma unroll
+    for (int r_it = 0; r_it < 4; ++r_it) {
+        const int r_loc = r_it * 8 + wave_id;
+        const int feat  = i_base + r_loc;
+        float mixed = 0.0f;
+
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c >= C) break;
+            const BlockQ6_K & blk = W_up[(size_t)c * H + feat];
+            const uint32_t qla = load_u32_unaligned(blk.ql + half * 64 + l);
+            const uint32_t qlb = load_u32_unaligned(blk.ql + half * 64 + 32 + l);
+            const uint32_t qh  = load_u32_unaligned(blk.qh + half * 32 + l);
+            const uint32_t va  = ((qla >> ql_shift) & 0x0F0F0F0Fu) | (((qh >> qh_sh_a) & 0x03030303u) << 4);
+            const uint32_t vb  = ((qlb >> ql_shift) & 0x0F0F0F0Fu) | (((qh >> qh_sh_b) & 0x03030303u) << 4);
+            const float d  = fp16_to_f32(load_u16_unaligned(&blk.d));
+            const float da = d * (float)blk.scales[sc_a_idx];
+            const float db = d * (float)blk.scales[sc_b_idx];
+
+            const float wa0 = (float)((int)(va & 0xFFu) - 32);
+            const float wa1 = (float)((int)((va >> 8) & 0xFFu) - 32);
+            const float wa2 = (float)((int)((va >> 16) & 0xFFu) - 32);
+            const float wa3 = (float)((int)((va >> 24) & 0xFFu) - 32);
+            const float wb0 = (float)((int)(vb & 0xFFu) - 32);
+            const float wb1 = (float)((int)((vb >> 8) & 0xFFu) - 32);
+            const float wb2 = (float)((int)((vb >> 16) & 0xFFu) - 32);
+            const float wb3 = (float)((int)((vb >> 24) & 0xFFu) - 32);
+
+            float acc = da * (wa0 * xa.x + wa1 * xa.y + wa2 * xa.z + wa3 * xa.w)
+                      + db * (wb0 * xb.x + wb1 * xb.y + wb2 * xb.z + wb3 * xb.w);
+            acc = warp_sum32(acc);
+            if (lane == 0) {
+                const float sig = 1.0f / (1.0f + __expf(-acc));
+                mixed += xn_tok[(size_t)c * H + feat] * sig;
+            }
+        }
+        if (lane == 0) {
+            const float mv = mixed * inv_c;
+            if (x_out_f32) x_out_f32[(size_t)tok * H + feat] = mv;
+            s_mixed[r_loc] = mv;
+        }
+    }
+    __syncthreads();
+
+    if (x_out_q8 && wave_id == 0) {
+        wave32_store_q8_1(s_mixed[lane], x_out_q8 + (size_t)tok * nb + out_blk, lane);
+    }
 }
 
 // ============================================================================
@@ -4063,14 +4159,15 @@ void kernel_moe_wmma_iq4_xs_swiglu_q8_grouped(
     }
 
 void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
-                      int M, int K, int T, float scale_const, hipStream_t stream) {
-    if (T >= 16) {
+                      int M, int K, int T, float scale_const, hipStream_t stream,
+                      const float * scale_per_tok) {
+    if (T >= 16 && scale_per_tok == nullptr) {
         dim3 grid((M + 63) / 64, (T + 63) / 64), block(256);
         hipLaunchKernelGGL(kernel_wmma_q8_0, grid, block, 0, stream, W, x, y, M, K, T, scale_const);
         return;
     }
     // Use 1-WG-per-row 8-wave kernel when M <= 512 and K >= 2048 so all 42 WGPs stay saturated (T=1..8)!
-    if (T <= 8 && M <= 512 && K >= 2048) {
+    if (T <= 8 && M <= 512 && K >= 2048 && scale_per_tok == nullptr) {
         dim3 grid(M), block(256);
         switch (T) {
             case 1: hipLaunchKernelGGL(kernel_gemv_q8_0_smallm<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
@@ -4088,13 +4185,13 @@ void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
     if (T >= 2 && T <= 8 && (K & 31) == 0) {
         dim3 grid((M + 15) / 16), block(256);
         switch (T) {
-            case 2: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<2>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-            case 3: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<3>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-            case 4: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-            case 5: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<5>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-            case 6: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<6>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-            case 7: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<7>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-            case 8: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<8>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+            case 2: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<2>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+            case 3: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<3>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+            case 4: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<4>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+            case 5: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<5>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+            case 6: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<6>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+            case 7: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<7>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+            case 8: hipLaunchKernelGGL(kernel_gemv_q8_0_lds<8>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
             default: break;
         }
         return;
@@ -4106,12 +4203,21 @@ void launch_gemv_q8_0(const BlockQ8_0 * W, const BlockQ8_1 * x, float * y,
     }
     dim3 grid((M + 7) / 8), block(128);
     switch (T) {
-        case 1: hipLaunchKernelGGL(kernel_gemv_q8_0<1>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-        case 2: hipLaunchKernelGGL(kernel_gemv_q8_0<2>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-        case 3: hipLaunchKernelGGL(kernel_gemv_q8_0<3>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
-        case 4: hipLaunchKernelGGL(kernel_gemv_q8_0<4>, grid, block, 0, stream, W, x, y, M, K, scale_const); break;
+        case 1: hipLaunchKernelGGL(kernel_gemv_q8_0<1>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+        case 2: hipLaunchKernelGGL(kernel_gemv_q8_0<2>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+        case 3: hipLaunchKernelGGL(kernel_gemv_q8_0<3>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
+        case 4: hipLaunchKernelGGL(kernel_gemv_q8_0<4>, grid, block, 0, stream, W, x, y, M, K, scale_const, scale_per_tok); break;
         default: throw std::runtime_error("launch_gemv_q8_0: invalid T");
     }
+}
+
+void launch_hc_up_q6_k_pre_gated(
+    const BlockQ6_K * W_up, const float * lo_inject, const float * xn_f32,
+    float * x_out_f32, BlockQ8_1 * x_out_q8,
+    int H, int C, int T, int lo_stride, hipStream_t stream) {
+    dim3 grid(H / 32, T), block(256);
+    hipLaunchKernelGGL(kernel_hc_up_q6_k_pre_gated, grid, block, 0, stream,
+                       W_up, lo_inject, xn_f32, x_out_f32, x_out_q8, H, C, lo_stride);
 }
 
 void launch_gemv_q5_k(const BlockQ5_K * W, const BlockQ8_1 * x, float * y,

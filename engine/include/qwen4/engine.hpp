@@ -289,12 +289,13 @@ private:
         const float * d_res_hc,
         const DeviceBuffer & w_norm, const DeviceBuffer & w_down, GgmlType down_type,
         const DeviceBuffer & w_up, GgmlType up_type,
-        bool has_inject, int T);
+        bool has_inject, int T, bool skip_norm = false);
     void run_layer(int il, int pos0, int T, bool is_mtp_layer = false,
                    const int32_t * d_pos0 = nullptr, bool save_snaps = false,
-                   bool record_router_trace = false);
+                   bool record_router_trace = false,
+                   const float * next_attn_norm = nullptr, float * h_nextn_copy = nullptr);
     void run_layer_pre_router(int il, int pos0, int T, const int32_t * d_pos0, bool save_snaps,
-                              bool record_router_trace = false);
+                              bool record_router_trace = false, bool attn_norm_fused = false);
     void run_layer_shexp(int il, int T);
     void init_exp_slab_ptr_table();
     void wait_pending_dma_on_stream();
@@ -445,6 +446,7 @@ private:
     DeviceBuffer d_shexp_mid_f32_; // [kMaxT, 512] F32
     DeviceBuffer d_shexp_mid_q8_;  // [kPrefillT, 16] BlockQ8_1
     DeviceBuffer d_shexp_out_;     // [kPrefillT, 2048] F32
+    DeviceBuffer d_shexp_scale_;   // [kMaxT] F32 (fused into router_logits_f16 + shexp_down!)
     DeviceBuffer d_moe_act_q8_;    // [kPrefillT * 8, 16] BlockQ8_1
     DeviceBuffer d_exp_counts_;    // [256] int32_t (GPU MoE prefill grouping)
     DeviceBuffer d_exp_offsets_;   // [256] int32_t
