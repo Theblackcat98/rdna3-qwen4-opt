@@ -320,7 +320,7 @@ private:
     hipStream_t   dma_stream_ = nullptr;
     hipEvent_t    ev_trunk_done_     = nullptr;
     hipEvent_t    ev_dma_            = nullptr;
-    static constexpr int kMaxPrefillBufs = 4; // Wave 3: deeper bulk-prefill DMA pipeline (falls back to 2 when the slab pool is small)
+    static constexpr int kMaxPrefillBufs = 12; // Wave 3: bulk-prefill DMA pipeline depth cap (actual depth is slab-pool-sized at runtime)
     hipEvent_t    ev_prefill_start_  = nullptr;
     hipEvent_t    ev_prefill_dma_[kMaxPrefillBufs] = {};
     hipEvent_t    ev_prefill_use_[kMaxPrefillBufs] = {};

@@ -6,8 +6,8 @@ Targets for this wave (RX 7900 XT, `UD-IQ4_XS`, Q4_0 KV, `--graph 1`):
 | --- | --- | --- |
 | Decode, code, 64K unfilled | 191.75 t/s | 205–215 t/s on IQ4_XS (see "250 t/s" below) |
 | Decode, code, 256K 85% filled | 191.75 t/s | 200–210 t/s on IQ4_XS |
-| Prefill pp512, 64K | 1,369 t/s | **+30% → ~1,780 t/s** |
-| Prefill pp512, 256K | 1,203 t/s | **+30% → ~1,560 t/s** |
+| Prefill pp512, 64K | 1,369 t/s | **+30% → ~1,780 t/s** (model predicts +15–30%; see §2) |
+| Prefill pp512, 256K | 1,203 t/s | **+30% → ~1,560 t/s** (model predicts +15–30%; see §2) |
 
 ## What this PR changes
 
@@ -37,23 +37,32 @@ for it. Expected gain is workload-dependent: largest on mixed/code traffic,
 ~neutral on pure low-acceptance prose (it falls back to depth 1–2, which is
 the point).
 
-### 2. Bulk-prefill DMA pipeline depth 2 → 4 buffers
+### 2. Bulk-prefill DMA pipeline: 2 buffers → pool-sized depth (≤12)
 
 The bulk-MoE prefill path streamed non-resident layers through 2 slab
 buffers. One layer slab is 416 MiB ≈ 14.6 ms at the measured 28.5 GB/s PCIe
-rate, but a cached layer's grouped GEMM at T=512 takes ~9 ms — so the DMA
-fell ~5.6 ms further behind per layer and the compute stream stalled on
-`ev_prefill_dma_` for most of the 14 (64K) / 20 (256K) cached layers
-(~78–110 ms of stall per 512-token chunk). With 4 buffers the DMA runs
-ahead through the whole resident section (~26 layers of compute cover) plus
-the first cached layers, converting the per-layer stall into a one-time
-pipeline fill. Falls back to 2 buffers when the slab pool has < 1024 slots.
-Bulk prefill now invalidates `n_pb * 256` pool slots instead of a hardcoded
-512.
+rate, but a cached layer's grouped GEMM at T=512 takes ~9 ms — inside the
+cached section the DMA can *never* catch up (14.6 > 9), so depth only pays
+by letting the DMA consume the **resident section's compute window**
+(~26 layers ≈ 230 ms at 64K) as run-ahead. The 2-buffer pipeline used
+29 ms of that window, then stalled ~5.6 ms per cached layer — roughly
+50 ms (64K) to 85 ms (256K) of stall per 512-token chunk.
 
-If the stall model holds, removing most of it is worth ~+20–30% on pp512;
+This PR sizes the pipeline to the slab pool: `min(12, n_slots/256,
+n_cached_layers)` buffers — 8 at 64K (2,057 slots), 10 at 256K (2,562
+slots) — staging most or all cached layers during the resident window and
+draining the modelled stall to ~0. Buffers are pool slots
+`0 .. n_pb*256-1`, freed by the existing post-prefill `invalidate_range`
+(now sized `n_pb * 256` instead of a hardcoded 512); nothing else runs
+against the pool during prefill, and no extra VRAM is allocated.
+
+Model prediction: removing ~50–85 ms from a 374 ms (64K) / 426 ms (256K)
+chunk gives pp512 ≈ 1,580–1,690 t/s @ 64K and ≈ 1,490–1,560 t/s @ 256K
+(**+15–30%**). The +30% target sits at the optimistic edge of the model;
 the `--profile` split (`cached_dma_ms` vs `cached_ms`) before/after is the
-check.
+check, and any shortfall means the stall was smaller than modelled — the
+remaining lever after that is streaming fewer bytes (expert-selective
+staging at smaller chunk sizes), not more buffers.
 
 ## The honest math on 250 t/s decode
 

@@ -1516,15 +1516,22 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
     } else {
         wait_pending_dma_on_stream();
         // Eager / Prefill path (T > 8 OR graph disabled)
-        // Wave 3: bulk-prefill DMA pipeline depth. One full layer slab is
-        // 416 MiB ≈ 14.6 ms at 28.5 GB/s PCIe, while a cached layer's grouped
-        // GEMM at T=512 takes ~9 ms — with only 2 buffers the DMA falls
-        // ~5.6 ms further behind per layer and the compute stream stalls on
-        // ev_prefill_dma_ for most cached layers. 4 buffers let the DMA run
-        // ahead through the whole resident section plus the first cached
-        // layers, turning the lockstep stall into a one-time pipeline fill.
-        // Needs 4*256 = 1024 slab-pool slots; smaller pools keep 2 buffers.
-        const int n_pb = (use_bulk_moe && moe_cache_.n_slots >= 1024) ? kMaxPrefillBufs : 2;
+        // Wave 3: bulk-prefill DMA pipeline depth, sized to the slab pool.
+        // One layer slab is 416 MiB ≈ 14.6 ms at 28.5 GB/s PCIe; a cached
+        // layer's grouped GEMM at T=512 takes ~9 ms, so in steady state the
+        // DMA can never keep up inside the cached section alone — depth only
+        // pays by letting the DMA consume the *resident* section's compute
+        // window (~26 layers ≈ 230 ms at 64K) as run-ahead. The old 2-buffer
+        // pipeline used 29 ms of that window and then stalled ~5.6 ms per
+        // cached layer. Pool-sized depth (8 buffers @ 64K = 2,057 slots,
+        // 10 @ 256K = 2,562 slots) stages most/all cached layers during the
+        // resident window and drains the stall to ~0. Buffers are pool slots
+        // 0..n_pb*256-1, freed by the invalidate_range below; nothing else
+        // runs against the pool during prefill.
+        const int n_cached_layers = n_trunk - n_res;
+        const int n_pb = use_bulk_moe
+            ? std::max(2, std::min({kMaxPrefillBufs, moe_cache_.n_slots / 256, n_cached_layers}))
+            : 2;
         if (use_bulk_moe) {
             HIP_CHECK(hipEventRecord(ev_prefill_start_, stream_));
             HIP_CHECK(hipStreamWaitEvent(dma_stream_, ev_prefill_start_, 0));
