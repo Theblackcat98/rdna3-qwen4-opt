@@ -1896,24 +1896,44 @@ void Qwen4Engine::run_dflash2_draft(
 // a wider T verify) is paid for tokens that get rejected. This controller
 // keeps EMAs of per-slot acceptance and of the two cycle costs (draft,
 // trunk verify by T) and picks the depth maximizing predicted tokens/ms.
-// Priors are the Wave 2 measured values; measurements replace them online.
+// Priors: trunk T=1..3 are the Wave 2 measurements, T=4..8 extrapolated
+// at the measured ~1.1 ms/T marginal; online measurements replace them.
 // Hysteresis (3%) + a 4-iteration warmup at the caller's depth keep it
-// from oscillating. Host-side only: zero GPU work, zero output change —
+// from oscillating, and a max-depth probe every 16 iterations keeps the
+// deeper slots' acceptance measurable (they are unobservable otherwise).
+// Host-side only: zero GPU work, zero output change —
 // greedy acceptance stays exact for any depth sequence.
 struct AdaptiveDraftCtl {
     static constexpr double kAlpha = 0.12;
+    static constexpr int    kProbeEvery = 16; // iterations between max-depth probes
     double p_slot[7]    = {0.85, 0.68, 0.52, 0.42, 0.35, 0.30, 0.26};
     double trunk_ms[9]  = {0.0, 8.8, 9.9, 11.0, 12.1, 13.2, 14.3, 15.4, 16.5}; // index = T
     double draft_ms     = 0.55;  // per autoregressive draft step (blk.40 MTP)
     double draft_blk_ms = 0.0;   // whole-block draft cost (DFlash2); 0 = unmeasured
     int    cur          = 0;
     int    iters        = 0;
+    int    since_probe  = 0;
+    uint32_t obs[7]     = {};    // per-slot observation counts
 
     static double ema(double old_v, double x) { return old_v + kAlpha * (x - old_v); }
 
     void observe(int k_draft, int n_acc, double draft_total_ms, double trunk_total_ms, bool block_draft) {
         for (int j = 0; j < k_draft && j < 7; ++j) {
-            p_slot[j] = ema(p_slot[j], (n_acc > j) ? 1.0 : 0.0);
+            // CONDITIONAL acceptance: slot j is only genuinely reached when
+            // every earlier slot accepted (n_acc >= j). Recording (n_acc > j)
+            // unconditionally would teach the controller P(prefix survives
+            // through j) instead of P(j accepts | reached), double-counting
+            // the early slots in expected_tokens' product and systematically
+            // underrating every deeper slot.
+            if (n_acc < j) break;
+            const double x = (n_acc > j) ? 1.0 : 0.0;
+            // Fast average for a slot's first 16 samples (the prior counts as
+            // ~4 pseudo-observations, so one lucky sample can't swing it),
+            // EMA after that (tracks slow drift).
+            p_slot[j] = (obs[j] < 16)
+                ? p_slot[j] + (x - p_slot[j]) / (double)(obs[j] + 4)
+                : ema(p_slot[j], x);
+            obs[j]++;
         }
         if (k_draft > 0 && draft_total_ms > 0.0) {
             if (block_draft) {
@@ -1927,6 +1947,7 @@ struct AdaptiveDraftCtl {
             trunk_ms[T] = ema(trunk_ms[T], trunk_total_ms);
         }
         ++iters;
+        ++since_probe;
     }
 
     double expected_tokens(int k) const {
@@ -1943,6 +1964,17 @@ struct AdaptiveDraftCtl {
         if (cur <= 0) cur = max_depth;
         cur = std::min(cur, max_depth);
         if (iters < 4) return cur; // warmup at the caller's depth
+        // Exploration probe: slot j's acceptance is only observable on
+        // iterations that actually draft past it, so a purely greedy policy
+        // seals itself — once it drops to depth k it can never learn that a
+        // deeper slot improved (or that its pessimistic prior was wrong).
+        // One max-depth iteration every kProbeEvery iterations keeps every
+        // slot's estimate honest in both directions; bounded cost, and the
+        // probe does not move `cur`.
+        if (since_probe >= kProbeEvery && max_depth > cur) {
+            since_probe = 0;
+            return max_depth;
+        }
         int best = cur;
         double best_rate = expected_tokens(cur) / cycle_ms(cur, block_draft);
         for (int k = 1; k <= max_depth; ++k) {

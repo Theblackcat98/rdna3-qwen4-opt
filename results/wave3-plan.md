@@ -21,9 +21,20 @@ depth (MTP 1..3, DFlash2 1..7) that maximizes predicted tokens/ms:
 rate(k) = (1 + Σ_i Π_j≤i p_j) / (trunk_ms[k+1] + draft_cost(k))
 ```
 
-Priors are the Wave 2 measurements (trunk T=1..8: 8.8…16.5 ms, blk.40 step
-0.55 ms); online EMAs (α=0.12) replace them. 3% hysteresis + a 4-iteration
-warmup at the caller's depth prevent oscillation. Wired into both
+Priors are the Wave 2 measurements (trunk T=1..3: 8.8/9.9/11.0 ms, T=4..8
+extrapolated at the measured ~1.1 ms/T marginal, blk.40 step 0.55 ms);
+online estimates replace them. Two correctness properties matter here:
+acceptance is learned **conditionally** — slot j only counts on iterations
+where every earlier slot accepted, otherwise the product in `rate(k)`
+double-counts the early slots and systematically underrates depth — and a
+**max-depth probe every 16 iterations** keeps deeper slots measurable at
+all, since a slot's acceptance is unobservable on iterations that never
+draft past it (a purely greedy policy seals itself at shallow depths).
+3% hysteresis + a 4-iteration warmup prevent oscillation. The controller
+was validated out-of-tree against synthetic acceptance traces: it settles
+at depth 3 on code-like acceptance (p≈.9/.8/.7), depth 1 on prose-like
+(p≈.55/.3/.15), follows phase changes in both directions, and parks
+without thrashing over 2,000 iterations. Wired into both
 `generate_greedy_mtp` and `generate_stream` (greedy + stochastic — rejection
 sampling acceptance feeds the same per-slot signal). Host-side only: no GPU
 work added, and greedy output stays bit-exact for any depth sequence because

@@ -385,7 +385,7 @@ private:
     static constexpr int kMaxT = 8;
     static constexpr int kPrefillT = 512;
     static constexpr int kIdxBatch = 64;
-    static constexpr int kBulkMoeThreshold = 64; // T >= 64 uses 2-layer double-buffered PCIe DMA + grouped MoE
+    static constexpr int kBulkMoeThreshold = 64; // T >= 64 uses pool-sized pipelined PCIe DMA + grouped MoE (Wave 3)
     static constexpr int kCachedPtrStride  = kBulkMoeThreshold * 8; // 512 slots for T < 64 LRU cache path
 
     PinnedBuffer h_emb_pin_;       // [kPrefillT, 2048] F32
