@@ -23,6 +23,7 @@ struct EngineOptions {
     bool        enable_mtp       = true;
     std::string dflash2_path;             // Optional DFlash2 GGUF path (auto-disables blk.40 MTP & enables T=1..8!)
     int         max_draft_tokens = 0;     // 0 = auto (7 for DFlash2, 3 for MTP); >0 saves GDN snapshot VRAM!
+    bool        adaptive_draft   = false; // Wave 3: pick speculative depth per-iteration from measured acceptance + cycle costs
     bool        use_ic_draft_head= true;  // 64K exact-quant Smart Infinity-Cache draft LM head (all special + top code/English!)
     int         draft_vocab_size = 65536;
     size_t      vram_margin_mib  = 1792;  // Keep >= 1.75 GiB free for GNOME Wayland
@@ -319,9 +320,10 @@ private:
     hipStream_t   dma_stream_ = nullptr;
     hipEvent_t    ev_trunk_done_     = nullptr;
     hipEvent_t    ev_dma_            = nullptr;
+    static constexpr int kMaxPrefillBufs = 4; // Wave 3: deeper bulk-prefill DMA pipeline (falls back to 2 when the slab pool is small)
     hipEvent_t    ev_prefill_start_  = nullptr;
-    hipEvent_t    ev_prefill_dma_[2] = {};
-    hipEvent_t    ev_prefill_use_[2] = {};
+    hipEvent_t    ev_prefill_dma_[kMaxPrefillBufs] = {};
+    hipEvent_t    ev_prefill_use_[kMaxPrefillBufs] = {};
     bool          dma_pending_       = false;
     int           last_cached_trace_T_ = 0;
 

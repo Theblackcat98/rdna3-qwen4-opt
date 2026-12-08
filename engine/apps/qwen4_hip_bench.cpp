@@ -40,6 +40,7 @@ int main(int argc, char ** argv) {
         else if (a == "--graph" && i + 1 < argc) use_graph = (std::atoi(argv[++i]) != 0);
         else if (a == "--profile" && i + 1 < argc) do_profile = (std::atoi(argv[++i]) != 0);
         else if (a == "--prefill-bench") do_prefill_bench = true;
+        else if (a == "--adaptive-draft") opts.adaptive_draft = true;
         else if (a == "--vram-margin" && i + 1 < argc) opts.vram_margin_mib = (size_t)std::atoi(argv[++i]);
         else if (a == "--force-res" && i + 1 < argc) opts.force_resident_moe = std::atoi(argv[++i]);
         else if (a == "--workload" && i + 1 < argc) workload = argv[++i];

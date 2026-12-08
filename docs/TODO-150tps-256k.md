@@ -65,3 +65,11 @@ Because `Qwen4-35B-A3B` has `n_layer_nextn = 1` (`mean_len <= 2.65`) and `UD-IQ4
   - **Measured (apples-to-apples on `UD-IQ4_XS` @ 1.63 GiB desktop VRAM)**:
     - **64K**: **`163.3–169.1 t/s`** (`DF2-4`, `mean=3.63–3.74`) and **`180.04 t/s`** (`DF2-5`, `mean=4.10`) vs `134.98 t/s` (`blk.40 MTP-2`) → **`+25–33%` faster**!
     - **256K FULL 250K Populated**: **`142.28 t/s`** (`DF2-4`, `22/40` res) vs `138.16 t/s` (`MTP-2`, `21/40` res) → faster with `+1` extra resident layer (scales to `~155–165 t/s` on idle desktop, and `220–260+ t/s` with a 3-bit quant!).
+
+---
+
+## Wave 3 (PR) — Adaptive Depth + Deep Prefill Pipeline
+
+- [ ] **Confidence-adaptive speculative depth** (`--adaptive-draft`): EMA per-slot acceptance + measured draft/trunk costs pick MTP 1..3 / DF2 1..7 per iteration (3% hysteresis, 4-iter warmup). Wired into `generate_greedy_mtp` + `generate_stream`. Target: Code 200–215 t/s on `UD-IQ4_XS`.
+- [ ] **Bulk-prefill DMA pipeline 2 → 4 buffers**: kills the ~5.6 ms/layer DMA-lag stall on cached layers (416 MiB slab ≈ 14.6 ms PCIe vs ~9 ms grouped GEMM). Target: pp512 **+30%** (1,369 → ~1,780 t/s @ 64K; 1,203 → ~1,560 t/s @ 256K). Verify via `--profile` `cached_dma_ms`.
+- [ ] **250+ t/s decode**: NOT reachable on `UD-IQ4_XS` (needs ≤ 9.8 ms/verify incl. draft at mean 2.45 ≈ the 9.0 ms silicon floor). Route is `UD-IQ3_XXS`/`IQ3_S` (40/40 resident) + DFlash2 — engine support already landed; blocked only on downloading the IQ3 GGUF. See `results/wave3-plan.md`.
