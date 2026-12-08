@@ -243,7 +243,7 @@ Qwen4Engine::~Qwen4Engine() {
     if (ev_trunk_done_)    { (void)hipEventDestroy(ev_trunk_done_);    ev_trunk_done_    = nullptr; }
     if (ev_dma_)           { (void)hipEventDestroy(ev_dma_);           ev_dma_           = nullptr; }
     if (ev_prefill_start_) { (void)hipEventDestroy(ev_prefill_start_); ev_prefill_start_ = nullptr; }
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPrefillBufs; ++i) {
         if (ev_prefill_dma_[i]) { (void)hipEventDestroy(ev_prefill_dma_[i]); ev_prefill_dma_[i] = nullptr; }
         if (ev_prefill_use_[i]) { (void)hipEventDestroy(ev_prefill_use_[i]); ev_prefill_use_[i] = nullptr; }
     }
@@ -314,7 +314,7 @@ void Qwen4Engine::load(const std::string & first_shard_path, const EngineOptions
     HIP_CHECK(hipEventCreateWithFlags(&ev_trunk_done_,    hipEventDisableTiming));
     HIP_CHECK(hipEventCreateWithFlags(&ev_dma_,           hipEventDisableTiming));
     HIP_CHECK(hipEventCreateWithFlags(&ev_prefill_start_, hipEventDisableTiming));
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxPrefillBufs; ++i) {
         HIP_CHECK(hipEventCreateWithFlags(&ev_prefill_dma_[i], hipEventDisableTiming));
         HIP_CHECK(hipEventCreateWithFlags(&ev_prefill_use_[i], hipEventDisableTiming));
     }
@@ -1516,12 +1516,27 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
     } else {
         wait_pending_dma_on_stream();
         // Eager / Prefill path (T > 8 OR graph disabled)
+        // Wave 3: bulk-prefill DMA pipeline depth, sized to the slab pool.
+        // One layer slab is 416 MiB ≈ 14.6 ms at 28.5 GB/s PCIe; a cached
+        // layer's grouped GEMM at T=512 takes ~9 ms, so in steady state the
+        // DMA can never keep up inside the cached section alone — depth only
+        // pays by letting the DMA consume the *resident* section's compute
+        // window (~26 layers ≈ 230 ms at 64K) as run-ahead. The old 2-buffer
+        // pipeline used 29 ms of that window and then stalled ~5.6 ms per
+        // cached layer. Pool-sized depth (8 buffers @ 64K = 2,057 slots,
+        // 10 @ 256K = 2,562 slots) stages most/all cached layers during the
+        // resident window and drains the stall to ~0. Buffers are pool slots
+        // 0..n_pb*256-1, freed by the invalidate_range below; nothing else
+        // runs against the pool during prefill.
+        const int n_cached_layers = n_trunk - n_res;
+        const int n_pb = use_bulk_moe
+            ? std::max(2, std::min({kMaxPrefillBufs, moe_cache_.n_slots / 256, n_cached_layers}))
+            : 2;
         if (use_bulk_moe) {
             HIP_CHECK(hipEventRecord(ev_prefill_start_, stream_));
             HIP_CHECK(hipStreamWaitEvent(dma_stream_, ev_prefill_start_, 0));
-            prefetch_moe_layer_async(n_res, 0);
-            if (n_res + 1 < n_trunk) {
-                prefetch_moe_layer_async(n_res + 1, 1);
+            for (int b = 0; b < n_pb && n_res + b < n_trunk; ++b) {
+                prefetch_moe_layer_async(n_res + b, b);
             }
         }
 
@@ -1540,7 +1555,7 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
         if (use_bulk_moe) {
             const int LR = (int)cfg.hc_lowrank;
             for (int il = n_res; il < n_trunk; ++il) {
-                const int buf = (il - n_res) & 1;
+                const int buf = (il - n_res) % n_pb;
                 const bool attn_norm_fused = (il > 0 && !layers_[il].is_ple);
                 run_layer_pre_router(il, pos0, T, nullptr, false, /*record_router_trace=*/false, attn_norm_fused);
                 run_layer_shexp(il, T);
@@ -1580,16 +1595,16 @@ void Qwen4Engine::forward_trunk(const int32_t * tokens, int T, bool compute_logi
                     }
                 }
 
-                if (il + 2 < n_trunk) {
+                if (il + n_pb < n_trunk) {
                     HIP_CHECK(hipEventRecord(ev_prefill_use_[buf], stream_));
                     HIP_CHECK(hipStreamWaitEvent(dma_stream_, ev_prefill_use_[buf], 0));
-                    prefetch_moe_layer_async(il + 2, buf);
+                    prefetch_moe_layer_async(il + n_pb, buf);
                 }
             }
-            // Invalidate slots 0..511 overwritten by bulk prefill & reset their VRAM table entries to Zero-Copy host!
+            // Invalidate the slots overwritten by bulk prefill (n_pb * 256) & reset their VRAM table entries to Zero-Copy host!
             auto ** h_table = h_exp_slab_ptrs_pin_.as<const uint8_t *>();
             bool any_ev = false;
-            moe_cache_.invalidate_range(0, 512, [&](int ev_il, int ev_exp) {
+            moe_cache_.invalidate_range(0, n_pb * 256, [&](int ev_il, int ev_exp) {
                 const auto & Le = layers_[ev_il];
                 h_table[(size_t)ev_il * 256 + ev_exp] =
                     Le.ffn_exps_slab_host.dev_as<uint8_t>() + (size_t)ev_exp * Le.slab_exp_bytes;
@@ -1873,6 +1888,105 @@ void Qwen4Engine::run_dflash2_draft(
         d_logits_.as<float>(), temp, rng, out, stream_);
 }
 
+// Wave 3: confidence-adaptive speculative draft depth.
+//
+// Fixed-depth speculation wastes work at both ends. On high-acceptance
+// stretches (code/JSON) a deeper draft amortizes the verify trunk better;
+// on low-acceptance prose every extra draft step (~0.55 ms of blk.40, plus
+// a wider T verify) is paid for tokens that get rejected. This controller
+// keeps EMAs of per-slot acceptance and of the two cycle costs (draft,
+// trunk verify by T) and picks the depth maximizing predicted tokens/ms.
+// Priors: trunk T=1..3 are the Wave 2 measurements, T=4..8 extrapolated
+// at the measured ~1.1 ms/T marginal; online measurements replace them.
+// Hysteresis (3%) + a 4-iteration warmup at the caller's depth keep it
+// from oscillating, and a max-depth probe every 16 iterations keeps the
+// deeper slots' acceptance measurable (they are unobservable otherwise).
+// Host-side only: zero GPU work, zero output change —
+// greedy acceptance stays exact for any depth sequence.
+struct AdaptiveDraftCtl {
+    static constexpr double kAlpha = 0.12;
+    static constexpr int    kProbeEvery = 16; // iterations between max-depth probes
+    double p_slot[7]    = {0.85, 0.68, 0.52, 0.42, 0.35, 0.30, 0.26};
+    double trunk_ms[9]  = {0.0, 8.8, 9.9, 11.0, 12.1, 13.2, 14.3, 15.4, 16.5}; // index = T
+    double draft_ms     = 0.55;  // per autoregressive draft step (blk.40 MTP)
+    double draft_blk_ms = 0.0;   // whole-block draft cost (DFlash2); 0 = unmeasured
+    int    cur          = 0;
+    int    iters        = 0;
+    int    since_probe  = 0;
+    uint32_t obs[7]     = {};    // per-slot observation counts
+
+    static double ema(double old_v, double x) { return old_v + kAlpha * (x - old_v); }
+
+    void observe(int k_draft, int n_acc, double draft_total_ms, double trunk_total_ms, bool block_draft) {
+        for (int j = 0; j < k_draft && j < 7; ++j) {
+            // CONDITIONAL acceptance: slot j is only genuinely reached when
+            // every earlier slot accepted (n_acc >= j). Recording (n_acc > j)
+            // unconditionally would teach the controller P(prefix survives
+            // through j) instead of P(j accepts | reached), double-counting
+            // the early slots in expected_tokens' product and systematically
+            // underrating every deeper slot.
+            if (n_acc < j) break;
+            const double x = (n_acc > j) ? 1.0 : 0.0;
+            // Fast average for a slot's first 16 samples (the prior counts as
+            // ~4 pseudo-observations, so one lucky sample can't swing it),
+            // EMA after that (tracks slow drift).
+            p_slot[j] = (obs[j] < 16)
+                ? p_slot[j] + (x - p_slot[j]) / (double)(obs[j] + 4)
+                : ema(p_slot[j], x);
+            obs[j]++;
+        }
+        if (k_draft > 0 && draft_total_ms > 0.0) {
+            if (block_draft) {
+                draft_blk_ms = (draft_blk_ms <= 0.0) ? draft_total_ms : ema(draft_blk_ms, draft_total_ms);
+            } else {
+                draft_ms = ema(draft_ms, draft_total_ms / (double)k_draft);
+            }
+        }
+        const int T = k_draft + 1;
+        if (T >= 1 && T <= 8 && trunk_total_ms > 0.0) {
+            trunk_ms[T] = ema(trunk_ms[T], trunk_total_ms);
+        }
+        ++iters;
+        ++since_probe;
+    }
+
+    double expected_tokens(int k) const {
+        double e = 1.0, prod = 1.0;
+        for (int j = 0; j < k; ++j) { prod *= p_slot[j]; e += prod; }
+        return e;
+    }
+    double cycle_ms(int k, bool block_draft) const {
+        const double draft = block_draft ? (draft_blk_ms > 0.0 ? draft_blk_ms : 1.10)
+                                         : (double)k * draft_ms;
+        return trunk_ms[k + 1] + draft;
+    }
+    int choose(int max_depth, bool block_draft) {
+        if (cur <= 0) cur = max_depth;
+        cur = std::min(cur, max_depth);
+        if (iters < 4) return cur; // warmup at the caller's depth
+        // Exploration probe: slot j's acceptance is only observable on
+        // iterations that actually draft past it, so a purely greedy policy
+        // seals itself — once it drops to depth k it can never learn that a
+        // deeper slot improved (or that its pessimistic prior was wrong).
+        // One max-depth iteration every kProbeEvery iterations keeps every
+        // slot's estimate honest in both directions; bounded cost, and the
+        // probe does not move `cur`.
+        if (since_probe >= kProbeEvery && max_depth > cur) {
+            since_probe = 0;
+            return max_depth;
+        }
+        int best = cur;
+        double best_rate = expected_tokens(cur) / cycle_ms(cur, block_draft);
+        for (int k = 1; k <= max_depth; ++k) {
+            if (k == cur) continue;
+            const double r = expected_tokens(k) / cycle_ms(k, block_draft);
+            if (r > best_rate * 1.03) { best_rate = r; best = k; }
+        }
+        cur = best;
+        return cur;
+    }
+};
+
 std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
     int32_t first_token, int n_tokens, int n_draft, MtpStats & out_stats)
 {
@@ -1884,6 +1998,11 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
     const int max_d = has_df2 ? std::min(kMaxT - 1, dflash2_.config().block_size - 1) : 3;
     n_draft = std::max(1, std::min(max_d, n_draft));
     out_stats = {};
+
+    // Wave 3: adaptive speculative depth (opt-in; fixed depth otherwise).
+    const bool adaptive = opts_.adaptive_draft && max_d > 1;
+    AdaptiveDraftCtl ctl;
+    ctl.cur = n_draft;
 
     std::vector<int32_t> out;
     out.reserve(n_tokens);
@@ -1914,7 +2033,8 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
 
     while ((int)out.size() < n_tokens) {
         const int rem = n_tokens - (int)out.size();
-        const int k_draft = std::min(n_draft, rem);
+        const int k_draft = std::min(adaptive ? ctl.choose(max_d, has_df2) : n_draft, rem);
+        const auto it_t0 = std::chrono::steady_clock::now();
 
         verify_buf[0] = cur_tok;
         if (has_df2) {
@@ -1940,6 +2060,7 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
                 std::swap(h_in, h_out);
             }
         }
+        const auto it_t1 = std::chrono::steady_clock::now();
         out_stats.draft_proposed += k_draft;
 
         // 2. Single batched trunk verify pass (T = k_draft + 1) WITH per-token GDN+PLE snapshots + FUSED ARGMAX!
@@ -1952,6 +2073,7 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
         // Zero-syscall coherent atomic poll for T fused-argmax winners (~1 us vs ~40 us hipStreamSynchronize!)
         poll_argmax_ready(T);
         std::memcpy(target_argmax, h_argmax_coh_.as<const int32_t>(), (size_t)T * sizeof(int32_t));
+        const auto it_t2 = std::chrono::steady_clock::now();
         // Launch background frequency-guarded cache promotion on dma_stream_ -> overlaps 100% with blk.40 / DFlash2!
         promote_cached_experts_async(16);
 
@@ -1962,6 +2084,12 @@ std::vector<int32_t> Qwen4Engine::generate_greedy_mtp(
             n_acc++;
         }
         out_stats.draft_accepted += n_acc;
+        if (adaptive) {
+            auto ms_between = [](const auto & a, const auto & b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            ctl.observe(k_draft, n_acc, ms_between(it_t0, it_t1), ms_between(it_t1, it_t2), has_df2);
+        }
 
         for (int a = 0; a < n_acc && (int)out.size() < n_tokens; ++a) {
             out.push_back(verify_buf[a + 1]);
@@ -2296,6 +2424,11 @@ GenerateResult Qwen4Engine::generate_stream(
         ? std::max(0, std::min(std::min(kMaxT - 1, dflash2_.config().block_size - 1), n_draft))
         : std::max(0, std::min(3, n_draft));
 
+    // Wave 3: adaptive speculative depth (opt-in; fixed depth otherwise).
+    const bool adaptive = use_spec && opts_.adaptive_draft && max_draft > 1;
+    AdaptiveDraftCtl ctl;
+    ctl.cur = max_draft;
+
     int32_t verify_buf[kMaxT];
     int32_t target_argmax[kMaxT];
     SparseDist draft_dists[kMaxT];
@@ -2332,7 +2465,8 @@ GenerateResult Qwen4Engine::generate_stream(
 
         // Speculative Decode: DFlash2 (1..7) OR blk.40 MTP (1..3)
         const int rem_toks = max_tokens - res.n_gen;
-        const int k_draft  = std::min(max_draft, rem_toks);
+        const int k_draft  = std::min(adaptive ? ctl.choose(max_draft, has_df2) : max_draft, rem_toks);
+        const auto it_t0 = std::chrono::steady_clock::now();
 
         verify_buf[0] = cur_tok;
         if (has_df2) {
@@ -2363,6 +2497,7 @@ GenerateResult Qwen4Engine::generate_stream(
                 std::swap(h_in, h_out);
             }
         }
+        const auto it_t1 = std::chrono::steady_clock::now();
         res.mtp.draft_proposed += k_draft;
 
         const int T = k_draft + 1;
@@ -2405,7 +2540,14 @@ GenerateResult Qwen4Engine::generate_stream(
                 bonus_tok = target_dists[k_draft].sample(rng);
             }
         }
+        const auto it_t2 = std::chrono::steady_clock::now();
         res.mtp.draft_accepted += n_acc;
+        if (adaptive) {
+            auto ms_between = [](const auto & a, const auto & b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            ctl.observe(k_draft, n_acc, ms_between(it_t0, it_t1), ms_between(it_t1, it_t2), has_df2);
+        }
 
         // Emit accepted draft tokens + bonus token one by one (stopping immediately on EOS / stop / cancel!)
         bool keep_going = true;

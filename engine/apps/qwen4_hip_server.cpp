@@ -516,6 +516,7 @@ int main(int argc, char ** argv) {
             std::string kv = need("--kv");
             opts.kv_type = (kv == "q8_0") ? qwen4::KvQuantType::Q8_0 : qwen4::KvQuantType::Q4_0;
         } else if (a == "--mtp") n_draft = std::atoi(need("--mtp"));
+        else if (a == "--adaptive-draft") opts.adaptive_draft = true;
         else if (a == "--dflash2") opts.dflash2_path = need("--dflash2");
         else if (a == "--draft-vocab") opts.draft_vocab_size = std::atoi(need("--draft-vocab"));
         else if (a == "--ic-head") opts.use_ic_draft_head = (std::atoi(need("--ic-head")) != 0);
@@ -545,6 +546,7 @@ int main(int argc, char ** argv) {
                 "  -c, --ctx <N>              Context length (default: 65536; supports up to 262144)\n"
                 "  --kv <q4_0|q8_0>           KV cache quantization (default: q4_0)\n"
                 "  --mtp <0..7>               Speculative draft tokens (0 disables; 1..3 MTP, 1..7 DFlash2)\n"
+                "  --adaptive-draft           Wave 3: adapt speculative depth per-iteration from measured acceptance\n"
                 "  --dflash2 <path>           Optional DFlash2 block-diffusion drafter GGUF\n"
                 "  --draft-vocab <N>          Smart exact-quant draft head vocab (default: 65536)\n"
                 "  --vram-margin <MiB>        VRAM safety margin for desktop GPU (default: 1792)\n"

@@ -40,6 +40,7 @@ int main(int argc, char ** argv) {
         else if (a == "--graph" && i + 1 < argc) use_graph = (std::atoi(argv[++i]) != 0);
         else if (a == "--profile" && i + 1 < argc) do_profile = (std::atoi(argv[++i]) != 0);
         else if (a == "--prefill-bench") do_prefill_bench = true;
+        else if (a == "--adaptive-draft") opts.adaptive_draft = true;
         else if (a == "--vram-margin" && i + 1 < argc) opts.vram_margin_mib = (size_t)std::atoi(argv[++i]);
         else if (a == "--force-res" && i + 1 < argc) opts.force_resident_moe = std::atoi(argv[++i]);
         else if (a == "--workload" && i + 1 < argc) workload = argv[++i];
@@ -127,9 +128,12 @@ int main(int argc, char ** argv) {
             if (synth_ctx > 0) engine.set_synthetic_context_len(synth_ctx);
             engine.prefill(prompt);
             first_tok = engine.argmax_trunk(0);
-            // Warmup hipGraph capture for T=n_draft+1
+            // Warmup hipGraph capture for T=n_draft+1. With --adaptive-draft the
+            // controller visits several depths, and each new T captures its trunk
+            // graph lazily on first use — run a longer warmup so those captures
+            // (and the controller's cost EMAs) settle before the timed run.
             qwen4::MtpStats ms_warm;
-            (void)engine.generate_greedy_mtp(first_tok, 16, n_draft, ms_warm);
+            (void)engine.generate_greedy_mtp(first_tok, opts.adaptive_draft ? 64 : 16, n_draft, ms_warm);
 
             engine.reset_kv_and_state();
             if (synth_ctx > 0) engine.set_synthetic_context_len(synth_ctx);
