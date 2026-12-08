@@ -106,3 +106,12 @@ Acceptance criteria: `test_parity` exact with `--adaptive-draft` on;
 pp512 +30% at 64K and 256K; decode no regression on prose, improvement on
 code. Record results in this file's successor report, same format as
 `results/wave2-optimization-report.md`.
+
+**Measurement note (adaptive runs):** trunk hipGraphs are captured lazily
+per T. A fixed-depth run captures its single T in warmup; an adaptive run
+visits several T values and would eat one capture (~a verify pass plus
+capture overhead) inside the timed region the first time each new depth
+comes up, biasing the adaptive number *down*. The bench therefore warms up
+with 64 tokens instead of 16 when `--adaptive-draft` is set, so captures
+and the controller's EMAs settle before timing. If adaptive still wins
+under that handicap correction, the win is real.
